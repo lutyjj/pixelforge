@@ -59,7 +59,7 @@ use super::{
 use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
 use crate::vulkan::VideoContext;
-use config::validate_static;
+use config::{dpb_capacity, validate_static};
 use session::{EncodeJob, SLOTS, Session};
 
 /// Commands processed in strict FIFO submission order on the NVENC worker.
@@ -69,7 +69,7 @@ enum Command {
         reply: oneshot::Sender<Result<EncodedPacket>>,
     },
     Invalidate {
-        pts: u64,
+        lost: std::ops::Range<u64>,
         reply: mpsc::SyncSender<Result<()>>,
     },
     Reconfigure {
@@ -107,8 +107,22 @@ pub(crate) struct NvencEncoder {
 impl NvencEncoder {
     /// Create an NVENC encoder for `config`, or return why NVENC cannot encode it.
     pub(crate) fn create(context: VideoContext, config: EncodeConfig, plan: &Plan) -> Result<Self> {
+        Self::create_with_sync(context, config, plan, true)
+    }
+
+    fn create_with_sync(
+        context: VideoContext,
+        config: EncodeConfig,
+        plan: &Plan,
+        enable_external_sync: bool,
+    ) -> Result<Self> {
         let validated = validate_static(&context, &config, plan)?;
-        let session = Arc::new(Session::create(context.clone(), &config, &validated)?);
+        let session = Arc::new(Session::create_with_sync(
+            context.clone(),
+            &config,
+            &validated,
+            enable_external_sync,
+        )?);
 
         // Create the Vulkan timeline semaphore before spawning the worker so a
         // semaphore creation error cannot leave a detached thread behind.
@@ -174,7 +188,10 @@ impl NvencEncoder {
         gpu_wait_value: Option<u64>,
         cpu_waits: Vec<TimelinePoint>,
     ) -> Result<EncodeFuture> {
-        let idr = std::mem::take(&mut self.idr_pending);
+        let periodic_idr = self.config.gop_size > 0
+            && self.submitted > self.last_idr
+            && self.submitted - self.last_idr >= u64::from(self.config.gop_size);
+        let idr = std::mem::take(&mut self.idr_pending) || periodic_idr;
         let flags = if idr {
             self.last_idr = self.submitted;
             self.recovery_pending = false;
@@ -228,9 +245,9 @@ impl NvencEncoder {
         rx.recv().map_err(|_| PixelForgeError::Cancelled)?
     }
 
-    fn send_invalidate(&self, pts: u64) -> Result<()> {
+    fn send_invalidate(&self, lost: std::ops::Range<u64>) -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
-        let cmd = Command::Invalidate { pts, reply: tx };
+        let cmd = Command::Invalidate { lost, reply: tx };
         let sent = self
             .commands
             .as_ref()
@@ -249,12 +266,9 @@ impl Drop for NvencEncoder {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        unsafe {
-            self.session
-                .vulkan
-                .device()
-                .destroy_semaphore(self.done.semaphore, None)
-        };
+        // Retire through VideoContext so any caller holding a repeat future's
+        // `source_released()` timeline point does not wait on a destroyed handle.
+        self.session.vulkan.retire_semaphore(self.done.semaphore);
     }
 }
 
@@ -328,18 +342,22 @@ impl EncoderApi for NvencEncoder {
         self.idr_pending = true;
     }
     fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool {
-        if !self.session.caps.supports_ref_invalidation {
+        if !self.session.caps.supports_ref_invalidation || self.idr_pending {
             self.idr_pending = true;
             return false;
         }
-        // NVENC drops the lost frame and every frame predicted from it, and
-        // predicts the next one from an older reference in its DPB, which
-        // holds the last `max_reference_frames` frames since the key frame.
-        let window = u64::from(self.config.max_reference_frames.max(1));
+        // NVENC drops every invalidated frame and anything predicted from it,
+        // predicting the next frame from an older surviving reference in its DPB.
+        let window = u64::from(dpb_capacity(
+            self.config.codec,
+            self.config.max_reference_frames,
+        ));
         let oldest = self.last_idr.max(self.submitted.saturating_sub(window));
         let survives = first_lost_display_order > oldest
             && first_lost_display_order < self.submitted
-            && self.send_invalidate(first_lost_display_order).is_ok();
+            && self
+                .send_invalidate(first_lost_display_order..self.submitted)
+                .is_ok();
         if survives {
             self.recovery_pending = true;
         } else {
@@ -356,25 +374,33 @@ impl EncoderApi for NvencEncoder {
         self.idr_pending = true;
         Ok(())
     }
-    fn set_rate_control(&mut self, rate_control: RateControl) {
+    fn set_rate_control(&mut self, rate_control: RateControl) -> Result<()> {
         let mut next = self.config.clone();
         next.rate_control = rate_control;
-        match self.send_reconfigure(next, false) {
-            Ok(()) => self.config.rate_control = rate_control,
-            Err(e) => tracing::warn!("NVENC: the new rate control did not take: {e}"),
-        }
+        self.send_reconfigure(next, false)?;
+        self.config.rate_control = rate_control;
+        Ok(())
     }
-    fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32) {
+    fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32) -> Result<()> {
         let mut next = self.config.clone();
         next.frame_rate = frame_rate;
         next.virtual_buffer_size_ms = virtual_buffer_size_ms;
-        match self.send_reconfigure(next, false) {
-            Ok(()) => {
-                self.config.frame_rate = frame_rate;
-                self.config.virtual_buffer_size_ms = virtual_buffer_size_ms;
-            }
-            Err(e) => tracing::warn!("NVENC: the new frame rate did not take: {e}"),
-        }
+        self.send_reconfigure(next, false)?;
+        self.config.frame_rate = frame_rate;
+        self.config.virtual_buffer_size_ms = virtual_buffer_size_ms;
+        Ok(())
+    }
+}
+
+/// Ensures a pipeline slot is released even if an encode call unwinds.
+struct SlotGuard<'a> {
+    session: &'a Session,
+    slot: usize,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.session.release(self.slot);
     }
 }
 
@@ -383,19 +409,179 @@ fn run(session: Arc<Session>, commands: mpsc::Receiver<Command>) {
     for cmd in commands {
         match cmd {
             Command::Encode { job, reply } => {
-                let slot = job.slot;
+                let _release = SlotGuard {
+                    session: &session,
+                    slot: job.slot,
+                };
                 let result = session.encode(&job);
-                // Resolve the future before releasing the slot so a flush that
+                // Resolve the future before `_release` drops so a flush that
                 // sees the slot free finds every future already resolved.
                 let _ = reply.send(result);
-                session.release(slot);
             }
-            Command::Invalidate { pts, reply } => {
-                let _ = reply.send(session.invalidate(pts));
+            Command::Invalidate { lost, reply } => {
+                let _ = reply.send(session.invalidate(lost));
             }
             Command::Reconfigure { config, idr, reply } => {
                 let _ = reply.send(session.reconfigure(&config, idr));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VideoContextBuilder;
+    use crate::converter::{ColorConverter, ColorSpec, RgbFormat};
+    use crate::decoder::{DecodeConfig, Decoder, FramePoll};
+    use crate::encoder::input::SourceOwnership;
+    use crate::encoder::{BitDepth, EncodeConfig, EncoderBackend, RgbSource, Source};
+    use crate::test_source::create_src_image;
+
+    /// Exercises the CPU semaphore fallback path (`external_sync = None`)
+    /// against real NVENC and a real decoder.
+    #[test]
+    #[ignore = "requires an NVIDIA GPU with NVENC"]
+    fn cpu_wait_fallback_encodes_cleanly() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        crate::test_logging::init();
+        let context = VideoContextBuilder::new()
+            .enable_validation(std::env::var("PIXELFORGE_VALIDATION").is_ok())
+            .require_encode(Codec::H265)
+            .require_decode(Codec::H265)
+            .build()?;
+        let config = EncodeConfig::h265(320, 240)
+            .with_bit_depth(BitDepth::Eight)
+            .with_rate_control(RateControl::Cqp { qp: 22 })
+            .with_source(Source::Rgb(RgbSource::new(
+                RgbFormat::BGRA,
+                ColorSpec::Srgb,
+            )))
+            .with_backend(EncoderBackend::Nvenc);
+        let plan = crate::encoder::source::plan(&context, &config)?;
+        let mut encoder =
+            match NvencEncoder::create_with_sync(context.clone(), config, &plan, false) {
+                Ok(enc) => enc,
+                Err(PixelForgeError::NoSuitableDevice(_)) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+        assert!(encoder.session.external_semaphore().is_none());
+        let mut converter = ColorConverter::new(context.clone(), plan.converter.unwrap())?;
+
+        let mut stream = Vec::new();
+        for n in 0..4u32 {
+            let mut bgra = Vec::with_capacity(320 * 240 * 4);
+            for y in 0..240u32 {
+                for x in 0..320u32 {
+                    bgra.extend_from_slice(&[
+                        ((y + n) * 3) as u8,
+                        ((x + n * 3) * 2) as u8,
+                        (x ^ y) as u8,
+                        255,
+                    ]);
+                }
+            }
+            let src = unsafe { create_src_image(&context, 320, 240, &bgra)? };
+            let ConversionTarget::Buffer { buffer, signal } = encoder.conversion_target() else {
+                unreachable!()
+            };
+            assert!(signal.is_none());
+            let converted = converter.convert_into_buffer(
+                src.image,
+                SourceOwnership {
+                    old_layout: vk::ImageLayout::GENERAL,
+                    acquire_from: None,
+                    release_to: None,
+                    final_layout: vk::ImageLayout::GENERAL,
+                },
+                buffer,
+                &[],
+                &[],
+            )?;
+            let future = encoder.encode_frame(
+                FrameInput::InPlace,
+                FrameSync {
+                    waits: vec![converted.wait_info()],
+                    release_signals: Vec::new(),
+                },
+            )?;
+            let packet = pollster::block_on(future)?;
+            assert_eq!(packet.pts, u64::from(n));
+            stream.extend_from_slice(&packet.data);
+            context.wait_point(converted)?;
+        }
+        encoder.flush()?;
+        let mut decoder = Decoder::new(context, DecodeConfig::new(Codec::H265).with_byte_stream())?;
+        let mut decoded = 0usize;
+        decoder.decode(&stream, 0)?;
+        while let FramePoll::Frame(_) = decoder.try_next_frame()? {
+            decoded += 1;
+        }
+        decoder.finish()?;
+        while pollster::block_on(decoder.next_frame())?.is_some() {
+            decoded += 1;
+        }
+        assert_eq!(decoded, 4, "all CPU-wait fallback frames decode");
+        Ok(())
+    }
+
+    /// A repeat future's `source_released` point stays waitable after the
+    /// encoder is dropped: `NvencEncoder::drop` retires its semaphore
+    /// through `VideoContext` instead of destroying it.
+    #[test]
+    #[ignore = "requires an NVIDIA GPU with NVENC"]
+    fn dropped_encoder_keeps_repeat_semaphore_valid()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        crate::test_logging::init();
+        let context = VideoContextBuilder::new()
+            .require_encode(Codec::H265)
+            .build()?;
+        let config = EncodeConfig::h265(320, 240)
+            .with_bit_depth(BitDepth::Eight)
+            .with_rate_control(RateControl::Cqp { qp: 22 })
+            .with_source(Source::Rgb(RgbSource::new(
+                RgbFormat::BGRA,
+                ColorSpec::Srgb,
+            )))
+            .with_backend(EncoderBackend::Nvenc);
+        let plan = crate::encoder::source::plan(&context, &config)?;
+        let mut encoder =
+            match NvencEncoder::create_with_sync(context.clone(), config, &plan, false) {
+                Ok(enc) => enc,
+                Err(PixelForgeError::NoSuitableDevice(_)) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+        let mut converter = ColorConverter::new(context.clone(), plan.converter.unwrap())?;
+        let mut bgra = vec![0u8; 320 * 240 * 4];
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[128, 128, 128, 255]);
+        }
+        let src = unsafe { create_src_image(&context, 320, 240, &bgra)? };
+        let ConversionTarget::Buffer { buffer, .. } = encoder.conversion_target() else {
+            unreachable!()
+        };
+        let converted = converter.convert_into_buffer(
+            src.image,
+            SourceOwnership {
+                old_layout: vk::ImageLayout::GENERAL,
+                acquire_from: None,
+                release_to: None,
+                final_layout: vk::ImageLayout::GENERAL,
+            },
+            buffer,
+            &[],
+            &[],
+        )?;
+        let future = encoder.encode_frame(
+            FrameInput::InPlace,
+            FrameSync {
+                waits: vec![converted.wait_info()],
+                release_signals: Vec::new(),
+            },
+        )?;
+        let _ = pollster::block_on(future)?;
+        let released = EncoderApi::repeat_frame(&mut encoder, 0)?.source_released();
+        drop(encoder);
+        context.wait_point(released)?;
+        Ok(())
     }
 }

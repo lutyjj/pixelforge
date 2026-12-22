@@ -142,6 +142,25 @@ pub(super) fn check_caps(
             config.codec
         )));
     }
+    if config.encoder_tuning_mode == EncoderTuningMode::Lossless {
+        if !matches!(config.rate_control, RateControl::Cqp { .. }) {
+            return Err(PixelForgeError::NoSuitableDevice(
+                "NVENC: lossless tuning requires CQP rate control".to_string(),
+            ));
+        }
+        if query_cap(
+            libs,
+            encoder,
+            codec,
+            sys::NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE,
+        )? == 0
+        {
+            return Err(PixelForgeError::NoSuitableDevice(format!(
+                "NVENC: this GPU does not support lossless {:?}",
+                config.codec
+            )));
+        }
+    }
     let supports_ref_invalidation = query_cap(
         libs,
         encoder,
@@ -168,6 +187,15 @@ pub(super) fn parse_split_mode(value: Option<&str>) -> u32 {
         Some("3") => sys::NV_ENC_SPLIT_THREE_FORCED_MODE,
         _ => sys::NV_ENC_SPLIT_AUTO_MODE,
     }
+}
+
+/// Maximum reference frames NVENC's DPB holds for `codec`.
+pub(super) fn dpb_capacity(codec: Codec, max_reference_frames: u32) -> u32 {
+    let limit = match codec {
+        Codec::AV1 => 7,
+        _ => 16,
+    };
+    max_reference_frames.clamp(1, limit)
 }
 
 /// Frames from one key frame to the next: `gop_size`, where 0 is infinite.
@@ -233,6 +261,8 @@ pub(super) fn guids_equal(a: &sys::GUID, b: &sys::GUID) -> bool {
 pub(super) fn apply_config(nv: &mut sys::NV_ENC_CONFIG, config: &EncodeConfig) {
     let rc = &mut nv.rcParams;
     rc.multiPass = sys::NV_ENC_MULTI_PASS_DISABLED;
+    rc.set_enableLookahead(0);
+    rc.lookaheadDepth = 0;
     let peak = match config.rate_control {
         RateControl::Cbr { bitrate } => {
             rc.rateControlMode = sys::NV_ENC_PARAMS_RC_CBR;
@@ -258,10 +288,15 @@ pub(super) fn apply_config(nv: &mut sys::NV_ENC_CONFIG, config: &EncodeConfig) {
     };
     if peak > 0 {
         let bucket = |ms: u32| (peak as u64 * ms as u64 / 1000).min(u32::MAX as u64) as u32;
-        rc.vbvBufferSize = bucket(config.virtual_buffer_size_ms);
+        rc.vbvBufferSize = bucket(config.virtual_buffer_size_ms).max(1);
+        // NVENC treats vbvInitialDelay == 0 as driver default; map 0 ms to one
+        // frame's budget to constrain IDR frames to P-frame size.
+        let one_frame = (peak as u64 * config.frame_rate.denominator.max(1) as u64
+            / config.frame_rate.numerator.max(1) as u64)
+            .min(u32::MAX as u64) as u32;
         rc.vbvInitialDelay = match config.initial_virtual_buffer_size_ms {
-            0 => rc.vbvBufferSize,
-            ms => bucket(ms).min(rc.vbvBufferSize),
+            0 => one_frame.clamp(1, rc.vbvBufferSize),
+            ms => bucket(ms).clamp(1, rc.vbvBufferSize),
         };
     }
     let color = config.color.description();
@@ -269,13 +304,14 @@ pub(super) fn apply_config(nv: &mut sys::NV_ENC_CONFIG, config: &EncodeConfig) {
         BitDepth::Eight => 0,
         BitDepth::Ten => 2,
     };
+    let dpb = dpb_capacity(config.codec, config.max_reference_frames);
     // SAFETY: access only the union arm matching `config.codec`.
     unsafe {
         match config.codec {
             Codec::H265 => {
                 let hevc = &mut nv.encodeCodecConfig.hevcConfig;
                 hevc.idrPeriod = gop_length(config);
-                hevc.maxNumRefFramesInDPB = config.max_reference_frames.min(16);
+                hevc.maxNumRefFramesInDPB = dpb;
                 hevc.numRefL0 = references(config);
                 hevc.set_repeatSPSPPS(1);
                 hevc.set_chromaFormatIDC(1);
@@ -293,7 +329,7 @@ pub(super) fn apply_config(nv: &mut sys::NV_ENC_CONFIG, config: &EncodeConfig) {
             Codec::AV1 => {
                 let av1 = &mut nv.encodeCodecConfig.av1Config;
                 av1.idrPeriod = gop_length(config);
-                av1.maxNumRefFramesInDPB = config.max_reference_frames.min(7);
+                av1.maxNumRefFramesInDPB = dpb;
                 av1.numFwdRefs = references(config);
                 av1.set_repeatSeqHdr(1);
                 av1.set_chromaFormatIDC(1);

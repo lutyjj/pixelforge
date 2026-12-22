@@ -702,7 +702,8 @@ fn by_hand_and_by_encoder(
                 RgbFormat::BGRA,
                 ColorSpec::Srgb,
             )))
-            .with_conversion(ConversionPreference::Shader),
+            .with_conversion(ConversionPreference::Shader)
+            .with_backend(crate::EncoderBackend::Vulkan),
     )?;
     // All sources first, so that nothing else runs between the encoder's
     // submits. Each `SourceImage` drops (and waits) before the image it reads.

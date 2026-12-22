@@ -61,8 +61,8 @@ pub(crate) trait EncoderApi: Send {
     fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool;
     fn acknowledge_reference(&mut self, display_order: u64);
     fn set_color(&mut self, color: StreamColor) -> Result<()>;
-    fn set_rate_control(&mut self, rate_control: RateControl);
-    fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32);
+    fn set_rate_control(&mut self, rate_control: RateControl) -> Result<()>;
+    fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32) -> Result<()>;
 }
 
 /// Where the colour converter writes a frame for a backend to encode.
@@ -124,11 +124,13 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
     fn set_color(&mut self, color: StreamColor) -> Result<()> {
         CodecEncoder::set_color(self, color)
     }
-    fn set_rate_control(&mut self, rate_control: RateControl) {
-        CodecEncoder::set_rate_control(self, rate_control)
+    fn set_rate_control(&mut self, rate_control: RateControl) -> Result<()> {
+        CodecEncoder::set_rate_control(self, rate_control);
+        Ok(())
     }
-    fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32) {
-        CodecEncoder::set_frame_rate(self, frame_rate, virtual_buffer_size_ms)
+    fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32) -> Result<()> {
+        CodecEncoder::set_frame_rate(self, frame_rate, virtual_buffer_size_ms);
+        Ok(())
     }
 }
 
@@ -297,8 +299,7 @@ impl Encoder {
     pub fn set_rate_control(&mut self, rate_control: RateControl) -> Result<()> {
         rate_control.check(self.config.codec)?;
         rate_control.check_change_from(self.config.rate_control)?;
-        self.inner.set_rate_control(rate_control);
-        Ok(())
+        self.inner.set_rate_control(rate_control)
     }
 
     /// Budget each frame from the next one on for `numerator / denominator`
@@ -329,8 +330,7 @@ impl Encoder {
                 denominator,
             },
             virtual_buffer_size_ms,
-        );
-        Ok(())
+        )
     }
 
     /// The frame rate the encoder budgets each frame for now.
@@ -731,11 +731,11 @@ impl Encoder {
         let mut next = Self::new(self.context.clone(), config)?;
         // Made with the rate control the encoder was made with, it goes on
         // with the one set since, which was checked against that.
-        next.inner.set_rate_control(self.rate_control());
+        next.inner.set_rate_control(self.rate_control())?;
         // And with the frame rate and leaky bucket set since.
         let current = self.inner.config();
         next.inner
-            .set_frame_rate(current.frame_rate, current.virtual_buffer_size_ms);
+            .set_frame_rate(current.frame_rate, current.virtual_buffer_size_ms)?;
         next.pts_offset = self.pts_offset + encoded;
         next.id = self.id;
         // A slot taken before is not a slot of the new encoder.

@@ -13,8 +13,8 @@ use ash::vk;
 use pixelforge::decoder::{DecodeConfig, Decoder};
 use pixelforge::{
     BitDepth, Codec, ColorRange, ColorSpec, EncodeConfig, EncodedPacket, Encoder, EncoderBackend,
-    Frame, FrameType, Handoff, PixelForgeError, RateControl, RgbFormat, RgbSource, Source,
-    SourceImage, StreamColor, VideoContext, VideoContextBuilder,
+    EncoderTuningMode, Frame, FrameRate, FrameType, Handoff, PixelForgeError, RateControl,
+    RgbFormat, RgbSource, Source, SourceImage, StreamColor, VideoContext, VideoContextBuilder,
 };
 
 const WIDTH: u32 = 320;
@@ -93,27 +93,34 @@ fn nvenc(
     }
 }
 
-/// The luma of every frame in `stream`, as samples.
-fn decode_luma(
+fn unpack_plane(plane: &[u8], depth: BitDepth) -> Vec<u16> {
+    match depth {
+        BitDepth::Ten => plane
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| u16::from_le_bytes(*s) >> 6)
+            .collect(),
+        _ => plane.iter().map(|&s| u16::from(s)).collect(),
+    }
+}
+
+/// One decoded frame: luma and interleaved chroma, as samples.
+type DecodedPlanes = (Vec<u16>, Vec<u16>);
+
+/// The luma and interleaved chroma of every frame in `stream`, as samples.
+fn decode_yuv(
     context: &VideoContext,
     codec: Codec,
     depth: BitDepth,
     stream: &[u8],
-) -> Result<Vec<Vec<u16>>, Box<dyn std::error::Error>> {
+) -> Result<Vec<DecodedPlanes>, Box<dyn std::error::Error>> {
     let mut readback = pixelforge::YuvDownloader::new(context)?;
     let mut decoder = Decoder::new(context.clone(), DecodeConfig::new(codec).with_byte_stream())?;
     let mut frames = Vec::new();
     decode_stream(&mut decoder, stream, |frame| {
-        let y = readback.download(&frame)?.y;
-        frames.push(match depth {
-            BitDepth::Ten => y
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|s| u16::from_le_bytes(*s) >> 6)
-                .collect(),
-            _ => y.iter().map(|&s| u16::from(s)).collect(),
-        });
+        let dl = readback.download(&frame)?;
+        frames.push((unpack_plane(&dl.y, depth), unpack_plane(&dl.uv, depth)));
         Ok(())
     })?;
     Ok(frames)
@@ -134,7 +141,8 @@ fn psnr(a: &[u16], b: &[u16], peak: f64) -> f64 {
 }
 
 /// NVENC encodes what the converter writes: its frames decode to what the
-/// same frames through Vulkan Video decode to, for both codecs and depths.
+/// same frames through Vulkan Video decode to (luma and chroma), for both
+/// codecs and depths.
 #[test]
 #[ignore = "requires an NVIDIA GPU with NVENC"]
 fn nvenc_matches_vulkan_video() -> TestResult {
@@ -173,20 +181,29 @@ fn nvenc_matches_vulkan_video() -> TestResult {
             } else {
                 255.0
             };
-            let ours = decode_luma(&context, codec, depth, &ours)?;
-            let theirs = decode_luma(&context, codec, depth, &theirs)?;
+            let ours = decode_yuv(&context, codec, depth, &ours)?;
+            let theirs = decode_yuv(&context, codec, depth, &theirs)?;
             assert_eq!(ours.len(), FRAMES as usize, "{codec:?} {depth:?} frames");
-            for (n, (a, b)) in ours.iter().zip(&theirs).enumerate() {
-                let p = psnr(a, b, peak);
-                assert!(p > 35.0, "{codec:?} {depth:?} frame {n}: PSNR {p:.1} dB");
+            for (n, ((ay, auv), (by, buv))) in ours.iter().zip(&theirs).enumerate() {
+                let py = psnr(ay, by, peak);
+                let puv = psnr(auv, buv, peak);
+                assert!(
+                    py > 35.0,
+                    "{codec:?} {depth:?} frame {n} Y: PSNR {py:.1} dB"
+                );
+                assert!(
+                    puv > 35.0,
+                    "{codec:?} {depth:?} frame {n} UV: PSNR {puv:.1} dB"
+                );
             }
         }
     }
     Ok(())
 }
 
-/// A key frame on request, a repeat, a recovery after a loss, and a new
-/// quantizer, in one stream that still decodes.
+/// Key frame request, repeat (pixel-checked), genuine packet-loss recovery
+/// (lost frames omitted from the bitstream before decoding), rate/fps updates,
+/// and rate/fps updates.
 #[test]
 #[ignore = "requires an NVIDIA GPU with NVENC"]
 fn nvenc_follows_the_controls() -> TestResult {
@@ -212,41 +229,89 @@ fn nvenc_follows_the_controls() -> TestResult {
         push(encode_frame(&context, &mut encoder, 4)?).frame_type,
         FrameType::Idr
     );
-    assert_eq!(push(pollster::block_on(encoder.repeat()?)?).pts, 5);
-    push(encode_frame(&context, &mut encoder, 6)?);
-    // Frame 6 is lost: frame 5 is still a reference to recover from.
+    let repeat_future = encoder.repeat()?;
+    assert_eq!(push(pollster::block_on(repeat_future)?).pts, 5);
+
+    // Simulate losing frames 6 and 7: omit both packets from the decoded stream.
+    let _lost6 = encode_frame(&context, &mut encoder, 6)?;
+    let _lost7 = encode_frame(&context, &mut encoder, 7)?;
     assert!(encoder.invalidate_reference_frames(6));
-    let recovery = push(encode_frame(&context, &mut encoder, 7)?);
+    let recovery = push(encode_frame(&context, &mut encoder, 8)?);
     assert!(
         recovery.is_recovery_frame,
-        "the frame after the loss recovers"
+        "the frame after the loss recovers without an IDR"
     );
+    assert_ne!(recovery.frame_type, FrameType::Idr);
+
     // A loss before the last key frame leaves nothing to recover from.
     assert!(!encoder.invalidate_reference_frames(2));
     assert_eq!(
-        push(encode_frame(&context, &mut encoder, 8)?).frame_type,
+        push(encode_frame(&context, &mut encoder, 9)?).frame_type,
         FrameType::Idr
     );
-    encoder.set_rate_control(RateControl::Cqp { qp: 34 })?;
+
+    let new_rc = RateControl::Cqp { qp: 34 };
+    encoder.set_rate_control(new_rc)?;
+    assert_eq!(encoder.rate_control(), new_rc);
     encoder.set_frame_rate(60, 1, 200)?;
-    push(encode_frame(&context, &mut encoder, 9)?);
+    assert_eq!(
+        encoder.frame_rate(),
+        FrameRate {
+            numerator: 60,
+            denominator: 1
+        }
+    );
+    push(encode_frame(&context, &mut encoder, 10)?);
     encoder.flush()?;
-    let frames = decode_luma(&context, Codec::H265, BitDepth::Eight, &stream)?;
-    assert_eq!(frames.len(), 10, "frames decoded");
+    drop(encoder);
+    // Encode frame 8 alone on a fresh encoder, so it is an IDR, as the
+    // reference for the recovery check below. (The drop-safety of a repeat
+    // future's semaphore is checked crate-internally, where
+    // `EncodeFuture::source_released` is visible.)
+    let mut second = Encoder::new(
+        context.clone(),
+        config(Codec::H265, BitDepth::Eight, EncoderBackend::Nvenc),
+    )?;
+    let ref_pkt = encode_frame(&context, &mut second, 8)?;
+    let ref_decoded = decode_yuv(&context, Codec::H265, BitDepth::Eight, &ref_pkt.data)?;
+    // Decode the stream with frames 6 and 7 genuinely missing.
+    let frames = decode_yuv(&context, Codec::H265, BitDepth::Eight, &stream)?;
+    assert_eq!(
+        frames.len(),
+        9,
+        "all 9 surviving frames decode cleanly without lost frames 6 and 7"
+    );
+    // Repeated frame 5 matches IDR frame 4.
+    let rep_y = psnr(&frames[4].0, &frames[5].0, 255.0);
+    let rep_uv = psnr(&frames[4].1, &frames[5].1, 255.0);
+    assert!(rep_y > 35.0, "repeat Y PSNR {rep_y:.1} dB");
+    assert!(rep_uv > 35.0, "repeat UV PSNR {rep_uv:.1} dB");
+    // Recovery frame (index 6 in surviving stream, original frame 8) matches frame 8.
+    let rec_y = psnr(&frames[6].0, &ref_decoded[0].0, 255.0);
+    let rec_uv = psnr(&frames[6].1, &ref_decoded[0].1, 255.0);
+    assert!(
+        rec_y > 30.0,
+        "recovery frame Y desynced after omitting lost frames: {rec_y:.1} dB"
+    );
+    assert!(
+        rec_uv > 30.0,
+        "recovery frame UV desynced after omitting lost frames: {rec_uv:.1} dB"
+    );
     Ok(())
 }
 
-/// Pipelined CBR/VBR frames with in-flight control calls and a live SDR-to-HDR10
-/// reconfigure all stay ordered and decode cleanly.
+/// Pipelined CBR/VBR frames with in-flight control calls, live SDR-to-HDR10
+/// reconfigure (H.265 and AV1), backend-switching reconfigure, and initial VBV
+/// constraint for IDR frames.
 #[test]
 #[ignore = "requires an NVIDIA GPU with NVENC"]
 fn nvenc_pipelines_frames_and_reconfigures() -> TestResult {
-    let context = context(Codec::H265)?;
+    let h265 = context(Codec::H265)?;
     let source = Source::Rgb(RgbSource::new(RgbFormat::BGRA, ColorSpec::Srgb));
     let cbr = config(Codec::H265, BitDepth::Ten, EncoderBackend::Nvenc)
         .with_rate_control(RateControl::Cbr { bitrate: 8_000_000 })
         .with_max_reference_frames(4);
-    let Some(mut encoder) = nvenc(&context, cbr, "nvenc_pipelines_frames_and_reconfigures")? else {
+    let Some(mut encoder) = nvenc(&h265, cbr, "nvenc_pipelines_frames_and_reconfigures")? else {
         return Ok(());
     };
 
@@ -254,9 +319,9 @@ fn nvenc_pipelines_frames_and_reconfigures() -> TestResult {
     let mut sources = Vec::new();
     let mut futures = Vec::new();
     for n in 0..4u32 {
-        let src = unsafe { create_src_image(&context, WIDTH, HEIGHT, &moving_frame(n))? };
+        let src = unsafe { create_src_image(&h265, WIDTH, HEIGHT, &moving_frame(n))? };
         let image = SourceImage::new(
-            &context,
+            &h265,
             src.image,
             Handoff::Device {
                 layout: vk::ImageLayout::GENERAL,
@@ -267,8 +332,17 @@ fn nvenc_pipelines_frames_and_reconfigures() -> TestResult {
 
     futures.push(encoder.submit(Frame::image(&sources[0].1))?);
     futures.push(encoder.submit(Frame::image(&sources[1].1))?);
-    encoder.set_rate_control(RateControl::Cbr { bitrate: 4_000_000 })?;
+    let lower_cbr = RateControl::Cbr { bitrate: 4_000_000 };
+    encoder.set_rate_control(lower_cbr)?;
+    assert_eq!(encoder.rate_control(), lower_cbr);
     encoder.set_frame_rate(60, 1, 200)?;
+    assert_eq!(
+        encoder.frame_rate(),
+        FrameRate {
+            numerator: 60,
+            denominator: 1
+        }
+    );
     futures.push(encoder.submit(Frame::image(&sources[2].1))?);
     // Invalidate frame 2 while earlier frames may still be in flight on the worker.
     assert!(encoder.invalidate_reference_frames(2));
@@ -278,6 +352,10 @@ fn nvenc_pipelines_frames_and_reconfigures() -> TestResult {
     for (idx, future) in futures.into_iter().enumerate() {
         let packet = pollster::block_on(future)?;
         assert_eq!(packet.pts, idx as u64);
+        if idx == 2 {
+            // Omit the lost frame from the decoded bitstream to prove recovery.
+            continue;
+        }
         if idx == 3 {
             assert!(
                 packet.is_recovery_frame,
@@ -293,32 +371,90 @@ fn nvenc_pipelines_frames_and_reconfigures() -> TestResult {
     };
     encoder.reconfigure(source, hdr)?;
     assert_eq!(encoder.config().color, hdr);
-    let post_idr = encode_frame(&context, &mut encoder, 4)?;
+    let post_idr = encode_frame(&h265, &mut encoder, 4)?;
     assert_eq!(post_idr.frame_type, FrameType::Idr);
     stream.extend_from_slice(&post_idr.data);
-    stream.extend_from_slice(&encode_frame(&context, &mut encoder, 5)?.data);
+    stream.extend_from_slice(&encode_frame(&h265, &mut encoder, 5)?.data);
     encoder.flush()?;
 
-    let decoded = decode_luma(&context, Codec::H265, BitDepth::Ten, &stream)?;
+    let decoded = decode_yuv(&h265, Codec::H265, BitDepth::Ten, &stream)?;
     assert_eq!(
         decoded.len(),
-        6,
-        "all pipelined and reconfigured frames decode"
+        5,
+        "all 5 surviving pipelined and reconfigured frames decode"
     );
 
-    // VBR encodes and decodes cleanly too.
+    // Reconfiguring Auto from RGB (NVENC) to YUV rebuilds cleanly onto Vulkan Video.
+    let mut auto_enc = Encoder::new(
+        h265.clone(),
+        config(Codec::H265, BitDepth::Eight, EncoderBackend::Auto),
+    )?;
+    assert_eq!(auto_enc.backend(), EncoderBackend::Nvenc);
+    auto_enc.reconfigure(Source::Yuv, StreamColor::default())?;
+    assert_eq!(auto_enc.backend(), EncoderBackend::Vulkan);
+
+    // AV1 10-bit live SDR -> HDR10 reconfigure decodes cleanly.
+    let av1_ctx = context(Codec::AV1)?;
+    let mut av1_enc = Encoder::new(
+        av1_ctx.clone(),
+        config(Codec::AV1, BitDepth::Ten, EncoderBackend::Nvenc),
+    )?;
+    let mut av1_stream = Vec::new();
+    av1_stream.extend_from_slice(&encode_frame(&av1_ctx, &mut av1_enc, 0)?.data);
+    av1_enc.reconfigure(source, hdr)?;
+    let av1_idr = encode_frame(&av1_ctx, &mut av1_enc, 1)?;
+    assert_eq!(av1_idr.frame_type, FrameType::Idr);
+    av1_stream.extend_from_slice(&av1_idr.data);
+    av1_stream.extend_from_slice(&encode_frame(&av1_ctx, &mut av1_enc, 2)?.data);
+    assert_eq!(
+        decode_yuv(&av1_ctx, Codec::AV1, BitDepth::Ten, &av1_stream)?.len(),
+        3,
+        "AV1 reconfigured frames decode"
+    );
+
+    // initial_virtual_buffer_size_ms == 0 constrains IDR size below full-buffer headroom.
+    let tight_idr = encode_frame(
+        &h265,
+        &mut Encoder::new(
+            h265.clone(),
+            config(Codec::H265, BitDepth::Eight, EncoderBackend::Nvenc)
+                .with_rate_control(RateControl::Cbr { bitrate: 300_000 })
+                .with_virtual_buffer_size_ms(1000)
+                .with_initial_virtual_buffer_size_ms(0),
+        )?,
+        0,
+    )?;
+    let loose_idr = encode_frame(
+        &h265,
+        &mut Encoder::new(
+            h265.clone(),
+            config(Codec::H265, BitDepth::Eight, EncoderBackend::Nvenc)
+                .with_rate_control(RateControl::Cbr { bitrate: 300_000 })
+                .with_virtual_buffer_size_ms(1000)
+                .with_initial_virtual_buffer_size_ms(1000),
+        )?,
+        0,
+    )?;
+    assert!(
+        tight_idr.data.len() < loose_idr.data.len(),
+        "initial_virtual_buffer_size_ms=0 should constrain IDR size ({} vs {})",
+        tight_idr.data.len(),
+        loose_idr.data.len()
+    );
+
+    // VBR encodes and decodes cleanly.
     let vbr = config(Codec::H265, BitDepth::Eight, EncoderBackend::Nvenc).with_rate_control(
         RateControl::Vbr {
             target: 4_000_000,
             max: 8_000_000,
         },
     );
-    let mut vbr_encoder = Encoder::new(context.clone(), vbr)?;
+    let mut vbr_encoder = Encoder::new(h265.clone(), vbr)?;
     let mut vbr_stream = Vec::new();
     for n in 0..4 {
-        vbr_stream.extend_from_slice(&encode_frame(&context, &mut vbr_encoder, n)?.data);
+        vbr_stream.extend_from_slice(&encode_frame(&h265, &mut vbr_encoder, n)?.data);
     }
-    let vbr_decoded = decode_luma(&context, Codec::H265, BitDepth::Eight, &vbr_stream)?;
+    let vbr_decoded = decode_yuv(&h265, Codec::H265, BitDepth::Eight, &vbr_stream)?;
     assert_eq!(vbr_decoded.len(), 4, "VBR frames decoded");
     Ok(())
 }
@@ -362,6 +498,12 @@ fn nvenc_refuses_what_it_cannot_encode() -> TestResult {
             config.dimensions.height = 16;
             config
         }),
+        (
+            "lossless with CBR",
+            nvenc_config()
+                .with_encoder_tuning_mode(EncoderTuningMode::Lossless)
+                .with_rate_control(RateControl::Cbr { bitrate: 4_000_000 }),
+        ),
     ];
     for (what, config) in refused {
         match Encoder::new(context.clone(), config) {

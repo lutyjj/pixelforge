@@ -88,10 +88,11 @@ unsafe impl Send for Session {}
 unsafe impl Sync for Session {}
 
 impl Session {
-    pub(super) fn create(
+    pub(super) fn create_with_sync(
         vulkan: VideoContext,
         config: &EncodeConfig,
         validated: &ValidatedConfig,
+        enable_external_sync: bool,
     ) -> Result<Self> {
         let libs = Libs::get()?;
         let device = cuda_device(&libs, &vulkan)?;
@@ -125,7 +126,9 @@ impl Session {
         };
         // From here any failure drops `session`, freeing what was already made.
         session.open(validated.codec_guid, validated.split_mode, config)?;
-        session.external_sync = session.try_create_external_sync();
+        if enable_external_sync {
+            session.external_sync = session.try_create_external_sync();
+        }
         for _ in 0..SLOTS {
             let slot = session.make_slot(validated.buffer_size)?;
             session.slots.push(slot);
@@ -243,6 +246,29 @@ impl Session {
         if !self.vulkan.external().sync_file || !self.libs.supports_external_semaphores() {
             return None;
         }
+        // Verify the Vulkan driver actually supports exporting timeline OPAQUE_FD
+        // semaphores before creating one (VUID-VkExportSemaphoreCreateInfo-handleTypes-01124).
+        let mut sem_type =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let ext_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)
+            .push(&mut sem_type);
+        let mut ext_props = vk::ExternalSemaphoreProperties::default();
+        unsafe {
+            self.vulkan
+                .instance()
+                .get_physical_device_external_semaphore_properties(
+                    self.vulkan.physical_device(),
+                    &ext_info,
+                    &mut ext_props,
+                );
+        }
+        if !ext_props
+            .external_semaphore_features
+            .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+        {
+            return None;
+        }
         match self.create_external_sync() {
             Ok(sync) => {
                 tracing::debug!("NVENC: GPU-side Vulkan-to-CUDA external timeline sync enabled");
@@ -282,7 +308,7 @@ impl Session {
                     .handle_type(handle_type),
             )
         } {
-            Ok(fd) => fd,
+            Ok(raw) => FdGuard(raw),
             Err(e) => {
                 unsafe { device.destroy_semaphore(vk_semaphore, None) };
                 return Err(PixelForgeError::vk("vkGetSemaphoreFdKHR")(e));
@@ -293,17 +319,15 @@ impl Session {
         let _current = match Current::push(libs, self.context) {
             Ok(c) => c,
             Err(e) => {
-                unsafe {
-                    close_fd(fd);
-                    device.destroy_semaphore(vk_semaphore, None);
-                }
+                drop(fd);
+                unsafe { device.destroy_semaphore(vk_semaphore, None) };
                 return Err(e);
             }
         };
 
         let mut desc: cuda::CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC = unsafe { std::mem::zeroed() };
         desc.type_ = cuda::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD;
-        desc.handle.fd = fd;
+        desc.handle.fd = fd.raw();
         let mut cuda_semaphore = std::ptr::null_mut();
         let import_fn = libs
             .cuda
@@ -311,12 +335,12 @@ impl Session {
             .expect("checked by supports_external_semaphores");
         let imported = unsafe { import_fn(&mut cuda_semaphore, &desc) };
         if imported != cuda::CUDA_SUCCESS {
-            unsafe {
-                close_fd(fd);
-                device.destroy_semaphore(vk_semaphore, None);
-            }
+            drop(fd);
+            unsafe { device.destroy_semaphore(vk_semaphore, None) };
             return cu_check(libs, imported, "cuImportExternalSemaphore").map(|_| unreachable!());
         }
+        // CUDA takes ownership of the fd only on success.
+        fd.into_cuda();
 
         let mut stream = std::ptr::null_mut();
         if let Err(e) = cu_check(
@@ -424,28 +448,30 @@ impl Session {
             .map_err(PixelForgeError::vk("vkBindBufferMemory"))?;
 
         let memory_fd = ash::khr::external_memory_fd::Device::load(self.vulkan.instance(), device);
-        let fd = unsafe {
-            memory_fd.get_memory_fd(
-                &vk::MemoryGetFdInfoKHR::default()
-                    .memory(slot.memory)
-                    .handle_type(handle_type),
-            )
-        }
-        .map_err(PixelForgeError::vk("vkGetMemoryFdKHR"))?;
+        let fd = FdGuard(
+            unsafe {
+                memory_fd.get_memory_fd(
+                    &vk::MemoryGetFdInfoKHR::default()
+                        .memory(slot.memory)
+                        .handle_type(handle_type),
+                )
+            }
+            .map_err(PixelForgeError::vk("vkGetMemoryFdKHR"))?,
+        );
 
         let libs = &self.libs;
         let _current = Current::push(libs, self.context)?;
         let mut handle: cuda::CUDA_EXTERNAL_MEMORY_HANDLE_DESC = unsafe { std::mem::zeroed() };
         handle.type_ = cuda::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
-        handle.handle.fd = fd;
+        handle.handle.fd = fd.raw();
         handle.size = requirements.size;
         handle.flags = cuda::CUDA_EXTERNAL_MEMORY_DEDICATED;
         let imported = unsafe { cu!(libs, import_external_memory)(&mut slot.cuda_memory, &handle) };
         if imported != cuda::CUDA_SUCCESS {
-            // CUDA takes ownership of the fd only on success.
-            unsafe { close_fd(fd) };
             return cu_check_init(libs, imported, "cuImportExternalMemory");
         }
+        // CUDA takes ownership of the fd only on success.
+        fd.into_cuda();
         let mut mapping: cuda::CUDA_EXTERNAL_MEMORY_BUFFER_DESC = unsafe { std::mem::zeroed() };
         mapping.size = size;
         cu_check_init(
@@ -607,14 +633,17 @@ impl Session {
         })
     }
 
-    pub(super) fn invalidate(&self, pts: u64) -> Result<()> {
+    pub(super) fn invalidate(&self, lost: std::ops::Range<u64>) -> Result<()> {
         let libs = &self.libs;
         let _params = self.params.lock().expect("params lock");
         let _current = Current::push(libs, self.context)?;
-        nv_check(
-            unsafe { nv!(libs, nvEncInvalidateRefFrames)(self.encoder, pts) },
-            "nvEncInvalidateRefFrames",
-        )
+        for pts in lost {
+            nv_check(
+                unsafe { nv!(libs, nvEncInvalidateRefFrames)(self.encoder, pts) },
+                "nvEncInvalidateRefFrames",
+            )?;
+        }
+        Ok(())
     }
 
     /// Reconfigure the live NVENC session failure-atomically: clone `params`
@@ -835,14 +864,27 @@ fn cuda_device(libs: &Libs, context: &VideoContext) -> Result<cuda::CUdevice> {
     ))
 }
 
-/// `close(2)`, for an fd that CUDA did not take ownership of.
-#[cfg(unix)]
-unsafe fn close_fd(fd: i32) {
-    unsafe extern "C" {
-        fn close(fd: i32) -> i32;
+/// RAII guard for a Vulkan-exported file descriptor until CUDA takes ownership.
+struct FdGuard(i32);
+
+impl FdGuard {
+    fn raw(&self) -> i32 {
+        self.0
     }
-    unsafe { close(fd) };
+
+    fn into_cuda(self) {
+        std::mem::forget(self);
+    }
 }
 
-#[cfg(not(unix))]
-unsafe fn close_fd(_fd: i32) {}
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            // SAFETY: `self.0` is an owned fd returned by Vulkan that was not
+            // transferred to CUDA.
+            drop(unsafe { OwnedFd::from_raw_fd(self.0) });
+        }
+    }
+}
