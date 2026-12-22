@@ -12,9 +12,9 @@ use common::source::{SrcImage, create_src_image};
 use ash::vk;
 use pixelforge::decoder::{DecodeConfig, Decoder};
 use pixelforge::{
-    BitDepth, Codec, ColorSpec, EncodeConfig, EncodedPacket, Encoder, EncoderBackend, Frame,
-    FrameType, Handoff, PixelForgeError, RateControl, RgbFormat, RgbSource, Source, SourceImage,
-    StreamColor, VideoContext, VideoContextBuilder,
+    BitDepth, Codec, ColorRange, ColorSpec, EncodeConfig, EncodedPacket, Encoder, EncoderBackend,
+    Frame, FrameType, Handoff, PixelForgeError, RateControl, RgbFormat, RgbSource, Source,
+    SourceImage, StreamColor, VideoContext, VideoContextBuilder,
 };
 
 const WIDTH: u32 = 320;
@@ -149,6 +149,7 @@ fn nvenc_matches_vulkan_video() -> TestResult {
             else {
                 return Ok(());
             };
+            assert_eq!(encoder.backend(), EncoderBackend::Nvenc);
             let mut vulkan = Encoder::new(
                 context.clone(),
                 config(codec, depth, EncoderBackend::Vulkan),
@@ -227,10 +228,98 @@ fn nvenc_follows_the_controls() -> TestResult {
         FrameType::Idr
     );
     encoder.set_rate_control(RateControl::Cqp { qp: 34 })?;
+    encoder.set_frame_rate(60, 1, 200)?;
     push(encode_frame(&context, &mut encoder, 9)?);
     encoder.flush()?;
     let frames = decode_luma(&context, Codec::H265, BitDepth::Eight, &stream)?;
     assert_eq!(frames.len(), 10, "frames decoded");
+    Ok(())
+}
+
+/// Pipelined CBR/VBR frames with in-flight control calls and a live SDR-to-HDR10
+/// reconfigure all stay ordered and decode cleanly.
+#[test]
+#[ignore = "requires an NVIDIA GPU with NVENC"]
+fn nvenc_pipelines_frames_and_reconfigures() -> TestResult {
+    let context = context(Codec::H265)?;
+    let source = Source::Rgb(RgbSource::new(RgbFormat::BGRA, ColorSpec::Srgb));
+    let cbr = config(Codec::H265, BitDepth::Ten, EncoderBackend::Nvenc)
+        .with_rate_control(RateControl::Cbr { bitrate: 8_000_000 })
+        .with_max_reference_frames(4);
+    let Some(mut encoder) = nvenc(&context, cbr, "nvenc_pipelines_frames_and_reconfigures")? else {
+        return Ok(());
+    };
+
+    // Keep source images alive until every pipelined future finishes.
+    let mut sources = Vec::new();
+    let mut futures = Vec::new();
+    for n in 0..4u32 {
+        let src = unsafe { create_src_image(&context, WIDTH, HEIGHT, &moving_frame(n))? };
+        let image = SourceImage::new(
+            &context,
+            src.image,
+            Handoff::Device {
+                layout: vk::ImageLayout::GENERAL,
+            },
+        )?;
+        sources.push((src, image));
+    }
+
+    futures.push(encoder.submit(Frame::image(&sources[0].1))?);
+    futures.push(encoder.submit(Frame::image(&sources[1].1))?);
+    encoder.set_rate_control(RateControl::Cbr { bitrate: 4_000_000 })?;
+    encoder.set_frame_rate(60, 1, 200)?;
+    futures.push(encoder.submit(Frame::image(&sources[2].1))?);
+    // Invalidate frame 2 while earlier frames may still be in flight on the worker.
+    assert!(encoder.invalidate_reference_frames(2));
+    futures.push(encoder.submit(Frame::image(&sources[3].1))?);
+
+    let mut stream = Vec::new();
+    for (idx, future) in futures.into_iter().enumerate() {
+        let packet = pollster::block_on(future)?;
+        assert_eq!(packet.pts, idx as u64);
+        if idx == 3 {
+            assert!(
+                packet.is_recovery_frame,
+                "frame after in-flight invalidation recovers"
+            );
+        }
+        stream.extend_from_slice(&packet.data);
+    }
+    drop(sources);
+
+    let hdr = StreamColor::Hdr10 {
+        range: ColorRange::Limited,
+    };
+    encoder.reconfigure(source, hdr)?;
+    assert_eq!(encoder.config().color, hdr);
+    let post_idr = encode_frame(&context, &mut encoder, 4)?;
+    assert_eq!(post_idr.frame_type, FrameType::Idr);
+    stream.extend_from_slice(&post_idr.data);
+    stream.extend_from_slice(&encode_frame(&context, &mut encoder, 5)?.data);
+    encoder.flush()?;
+
+    let decoded = decode_luma(&context, Codec::H265, BitDepth::Ten, &stream)?;
+    assert_eq!(
+        decoded.len(),
+        6,
+        "all pipelined and reconfigured frames decode"
+    );
+
+    // VBR encodes and decodes cleanly too.
+    let vbr = config(Codec::H265, BitDepth::Eight, EncoderBackend::Nvenc).with_rate_control(
+        RateControl::Vbr {
+            target: 4_000_000,
+            max: 8_000_000,
+        },
+    );
+    let mut vbr_encoder = Encoder::new(context.clone(), vbr)?;
+    let mut vbr_stream = Vec::new();
+    for n in 0..4 {
+        vbr_stream.extend_from_slice(&encode_frame(&context, &mut vbr_encoder, n)?.data);
+    }
+    let vbr_decoded = decode_luma(&context, Codec::H265, BitDepth::Eight, &vbr_stream)?;
+    assert_eq!(vbr_decoded.len(), 4, "VBR frames decoded");
     Ok(())
 }
 
@@ -267,6 +356,12 @@ fn nvenc_refuses_what_it_cannot_encode() -> TestResult {
             config.dimensions.height = HEIGHT + 1;
             config
         }),
+        ("below minimum NVENC dimensions", {
+            let mut config = nvenc_config();
+            config.dimensions.width = 16;
+            config.dimensions.height = 16;
+            config
+        }),
     ];
     for (what, config) in refused {
         match Encoder::new(context.clone(), config) {
@@ -275,10 +370,16 @@ fn nvenc_refuses_what_it_cannot_encode() -> TestResult {
             Ok(_) => panic!("NVENC encodes {what}"),
         }
     }
-    // Auto takes Vulkan Video for H.265 with B-frames instead.
-    Encoder::new(
+    // Auto takes NVENC when eligible and falls back to Vulkan Video for B-frames.
+    let auto_nvenc = Encoder::new(
+        context.clone(),
+        config(Codec::H265, BitDepth::Eight, EncoderBackend::Auto),
+    )?;
+    assert_eq!(auto_nvenc.backend(), EncoderBackend::Nvenc);
+    let auto_vulkan = Encoder::new(
         context.clone(),
         config(Codec::H265, BitDepth::Eight, EncoderBackend::Auto).with_b_frames(1),
     )?;
+    assert_eq!(auto_vulkan.backend(), EncoderBackend::Vulkan);
     Ok(())
 }

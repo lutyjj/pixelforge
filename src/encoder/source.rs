@@ -6,7 +6,7 @@
 //! RGB conversion, and always submits frames the same way.
 
 use super::rgb::rgb_input_bit_depth;
-use super::{BitDepth, ChromaFormat, EncodeConfig, StreamColor};
+use super::{BitDepth, ChromaFormat, EncodeConfig, EncoderBackend, StreamColor};
 use crate::converter::{ColorConverterConfig, ColorRange, ColorSpec, OutputFormat, RgbFormat};
 use crate::error::{PixelForgeError, Result};
 use crate::vulkan::VideoContext;
@@ -210,6 +210,12 @@ fn encoder_conversion(
             "{:?} frames have to be scaled to {}x{}, which only the colour converter does",
             rgb.size, config.dimensions.width, config.dimensions.height
         ));
+    }
+    if config.backend == EncoderBackend::Nvenc {
+        return not_here(
+            "NVENC uses the colour converter rather than VK_VALVE_video_encode_rgb_conversion"
+                .to_string(),
+        );
     }
     if !context.has_video_encode_rgb_conversion() {
         return not_here("the device has no VK_VALVE_video_encode_rgb_conversion".to_string());

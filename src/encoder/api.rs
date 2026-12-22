@@ -32,6 +32,8 @@ pub(crate) fn next_encoder_id() -> u64 {
 /// One blanket impl covers all codecs, so [`Encoder`] can hold any of them
 /// behind a single boxed pointer instead of an enum that re-dispatches by hand.
 pub(crate) trait EncoderApi: Send {
+    /// Which concrete backend is encoding this stream (never `Auto`).
+    fn backend(&self) -> EncoderBackend;
     /// The configuration in use: the one the encoder was made with, with the
     /// rate control and frame rate set since.
     fn config(&self) -> &EncodeConfig;
@@ -63,16 +65,23 @@ pub(crate) trait EncoderApi: Send {
     fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32);
 }
 
-/// Where the colour converter writes a frame for the backend to encode.
+/// Where the colour converter writes a frame for a backend to encode.
 pub(crate) enum ConversionTarget {
     /// A Vulkan Video input image.
     Video(vk::Image),
-    /// A buffer of packed planes, which NVENC reads through CUDA.
+    /// A storage buffer of packed YUV planes read by an external backend,
+    /// with an optional semaphore the converter signals when the write ends.
     #[cfg(feature = "nvenc")]
-    Buffer(vk::Buffer),
+    Buffer {
+        buffer: vk::Buffer,
+        signal: Option<vk::SemaphoreSubmitInfo<'static>>,
+    },
 }
 
 impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
+    fn backend(&self) -> EncoderBackend {
+        EncoderBackend::Vulkan
+    }
     fn config(&self) -> &EncodeConfig {
         &self.common.config
     }
@@ -243,6 +252,12 @@ impl Encoder {
     /// The conversion this encoder picked for its source.
     pub fn conversion(&self) -> Conversion {
         self.conversion
+    }
+
+    /// The engine this encoder uses: [`EncoderBackend::Vulkan`] or
+    /// [`EncoderBackend::Nvenc`].
+    pub fn backend(&self) -> EncoderBackend {
+        self.inner.backend()
     }
 
     /// The configuration, with any colour description set since.
@@ -507,13 +522,13 @@ impl Encoder {
                 &sync.release_signals,
             )?,
             #[cfg(feature = "nvenc")]
-            ConversionTarget::Buffer(buffer) => converter.convert_into_buffer(
-                image,
-                ownership,
-                buffer,
-                &sync.waits,
-                &sync.release_signals,
-            )?,
+            ConversionTarget::Buffer { buffer, signal } => {
+                let mut signals = sync.release_signals;
+                if let Some(signal) = signal {
+                    signals.push(signal);
+                }
+                converter.convert_into_buffer(image, ownership, buffer, &sync.waits, &signals)?
+            }
         };
         let mut future = self.inner.encode_frame(
             FrameInput::InPlace,

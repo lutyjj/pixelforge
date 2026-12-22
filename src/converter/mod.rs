@@ -941,24 +941,30 @@ impl ColorConverter {
             let workgroup_y = self.config.height.div_ceil(8);
             device.cmd_dispatch(self.command_buffer, workgroup_x, workgroup_y, 1);
 
-            // --- Phase 3: Copy output buffer to target image (encoder's input) ---
+            // --- Phase 3: Copy output buffer to target image (when not writing directly to a buffer) ---
+            #[cfg(feature = "nvenc")]
+            let copies_from_buffer = !matches!(target, Target::Buffer(_));
+            #[cfg(not(feature = "nvenc"))]
+            let copies_from_buffer = true;
 
-            // Memory barrier: buffer write -> buffer read
-            let output_buffer_barrier = vk::BufferMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .buffer(output)
-                .size(vk::WHOLE_SIZE);
+            if copies_from_buffer {
+                // Memory barrier: buffer write -> transfer read
+                let output_buffer_barrier = vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .buffer(output)
+                    .size(vk::WHOLE_SIZE);
 
-            device.cmd_pipeline_barrier(
-                self.command_buffer,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[output_buffer_barrier],
-                &[],
-            );
+                device.cmd_pipeline_barrier(
+                    self.command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[output_buffer_barrier],
+                    &[],
+                );
+            }
 
             match target {
                 Target::Video(target_image) => {
