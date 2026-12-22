@@ -27,6 +27,7 @@ pub(super) struct Cuda {
     pub external_memory_get_mapped_buffer: cuda::tcuExternalMemoryGetMappedBuffer,
     pub destroy_external_memory: cuda::tcuDestroyExternalMemory,
     pub mem_free: cuda::tcuMemFree_v2,
+    pub get_error_name: cuda::tcuGetErrorName,
 }
 
 pub(super) struct Libs {
@@ -90,6 +91,7 @@ impl Libs {
             ),
             destroy_external_memory: cu!(tcuDestroyExternalMemory, "cuDestroyExternalMemory"),
             mem_free: cu!(tcuMemFree_v2, "cuMemFree_v2"),
+            get_error_name: cu!(tcuGetErrorName, "cuGetErrorName"),
         };
 
         type GetMaxVersion = unsafe extern "C" fn(*mut u32) -> sys::NVENCSTATUS;
@@ -138,6 +140,9 @@ impl Libs {
             nvenc.nvEncLockBitstream.is_some(),
             nvenc.nvEncUnlockBitstream.is_some(),
             nvenc.nvEncDestroyEncoder.is_some(),
+            nvenc.nvEncGetEncodeGUIDCount.is_some(),
+            nvenc.nvEncGetEncodeGUIDs.is_some(),
+            nvenc.nvEncInvalidateRefFrames.is_some(),
         ];
         if used.contains(&false) {
             return Err("NVENC: the driver's function list misses a function".to_string());

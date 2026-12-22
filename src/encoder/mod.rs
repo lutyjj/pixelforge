@@ -263,10 +263,14 @@ impl From<EncodeContentHint> for vk::VideoEncodeContentFlagsKHR {
 ///
 /// NVENC needs the `nvenc` feature, an NVIDIA device with its driver's
 /// `libcuda.so.1` and `libnvidia-encode.so.1`, an RGB source the colour
-/// converter turns into YUV, and an H.265 or AV1 4:2:0 stream. It encodes
-/// what the converter writes, read through CUDA, and splits each frame
-/// across the GPU's encoders where it has more than one (split-frame
-/// encoding), which Vulkan Video cannot.
+/// converter turns into YUV, and an H.265 or AV1 4:2:0 stream of even size,
+/// without B-frames or acknowledged references, at quality levels 0 to 6
+/// (presets P1 to P7). It encodes what the converter writes, read through
+/// CUDA. On a GPU with more than one encoder it can split each frame across
+/// them (split-frame encoding), which Vulkan Video cannot: the driver
+/// decides by default, and does for 4K at the fast presets;
+/// `PIXELFORGE_NVENC_SPLIT` (`auto`, `disable`, `forced`, `2`, `3`)
+/// overrides it. A lost reference is dropped with NVENC's own invalidation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EncoderBackend {
     /// NVENC where it can encode the stream, Vulkan Video otherwise.
@@ -274,7 +278,8 @@ pub enum EncoderBackend {
     Auto,
     /// Vulkan Video.
     Vulkan,
-    /// NVENC; an error where it cannot encode the stream.
+    /// NVENC; an error where it cannot encode the stream, and always
+    /// without the `nvenc` feature.
     Nvenc,
 }
 

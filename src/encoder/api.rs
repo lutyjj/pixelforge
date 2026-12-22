@@ -752,7 +752,9 @@ fn create_codec_encoder(
     if config.backend != EncoderBackend::Vulkan {
         match super::nvenc::NvencEncoder::create(context.clone(), config.clone(), plan) {
             Ok(encoder) => return Ok(Box::new(encoder)),
-            Err(e) if config.backend == EncoderBackend::Auto => {
+            Err(e @ PixelForgeError::NoSuitableDevice(_))
+                if config.backend == EncoderBackend::Auto =>
+            {
                 tracing::info!("NVENC cannot encode this stream ({e}); using Vulkan Video");
             }
             Err(e) => return Err(e),

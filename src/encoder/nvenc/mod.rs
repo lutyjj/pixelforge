@@ -66,28 +66,6 @@ const SLOTS: usize = 2;
 /// NVIDIA's PCI vendor id.
 const NVIDIA: u32 = 0x10de;
 
-/// The error for an NVENC call that did not return `NV_ENC_SUCCESS`.
-fn nv_check(status: sys::NVENCSTATUS, call: &str) -> Result<()> {
-    if status == sys::NV_ENC_SUCCESS {
-        Ok(())
-    } else {
-        Err(PixelForgeError::Driver(format!(
-            "{call} returned NVENC status {status}"
-        )))
-    }
-}
-
-/// The error for a CUDA call that did not return `CUDA_SUCCESS`.
-fn cu_check(result: cuda::CUresult, call: &str) -> Result<()> {
-    if result == cuda::CUDA_SUCCESS {
-        Ok(())
-    } else {
-        Err(PixelForgeError::Driver(format!(
-            "{call} returned CUDA error {result}"
-        )))
-    }
-}
-
 /// An NVENC entry point; `Libs::load` checked that each one is there.
 macro_rules! nv {
     ($libs:expr, $name:ident) => {
@@ -108,6 +86,70 @@ macro_rules! cu {
     };
 }
 
+/// The name nvEncodeAPI.h gives an NVENC status.
+fn status_name(status: sys::NVENCSTATUS) -> &'static str {
+    match status {
+        sys::NV_ENC_SUCCESS => "NV_ENC_SUCCESS",
+        sys::NV_ENC_ERR_NO_ENCODE_DEVICE => "NV_ENC_ERR_NO_ENCODE_DEVICE",
+        sys::NV_ENC_ERR_UNSUPPORTED_DEVICE => "NV_ENC_ERR_UNSUPPORTED_DEVICE",
+        sys::NV_ENC_ERR_INVALID_ENCODERDEVICE => "NV_ENC_ERR_INVALID_ENCODERDEVICE",
+        sys::NV_ENC_ERR_INVALID_DEVICE => "NV_ENC_ERR_INVALID_DEVICE",
+        sys::NV_ENC_ERR_DEVICE_NOT_EXIST => "NV_ENC_ERR_DEVICE_NOT_EXIST",
+        sys::NV_ENC_ERR_INVALID_PTR => "NV_ENC_ERR_INVALID_PTR",
+        sys::NV_ENC_ERR_INVALID_EVENT => "NV_ENC_ERR_INVALID_EVENT",
+        sys::NV_ENC_ERR_INVALID_PARAM => "NV_ENC_ERR_INVALID_PARAM",
+        sys::NV_ENC_ERR_INVALID_CALL => "NV_ENC_ERR_INVALID_CALL",
+        sys::NV_ENC_ERR_OUT_OF_MEMORY => "NV_ENC_ERR_OUT_OF_MEMORY",
+        sys::NV_ENC_ERR_ENCODER_NOT_INITIALIZED => "NV_ENC_ERR_ENCODER_NOT_INITIALIZED",
+        sys::NV_ENC_ERR_UNSUPPORTED_PARAM => "NV_ENC_ERR_UNSUPPORTED_PARAM",
+        sys::NV_ENC_ERR_LOCK_BUSY => "NV_ENC_ERR_LOCK_BUSY",
+        sys::NV_ENC_ERR_NOT_ENOUGH_BUFFER => "NV_ENC_ERR_NOT_ENOUGH_BUFFER",
+        sys::NV_ENC_ERR_INVALID_VERSION => "NV_ENC_ERR_INVALID_VERSION",
+        sys::NV_ENC_ERR_MAP_FAILED => "NV_ENC_ERR_MAP_FAILED",
+        sys::NV_ENC_ERR_NEED_MORE_INPUT => "NV_ENC_ERR_NEED_MORE_INPUT",
+        sys::NV_ENC_ERR_ENCODER_BUSY => "NV_ENC_ERR_ENCODER_BUSY",
+        sys::NV_ENC_ERR_GENERIC => "NV_ENC_ERR_GENERIC",
+        sys::NV_ENC_ERR_UNIMPLEMENTED => "NV_ENC_ERR_UNIMPLEMENTED",
+        sys::NV_ENC_ERR_RESOURCE_REGISTER_FAILED => "NV_ENC_ERR_RESOURCE_REGISTER_FAILED",
+        sys::NV_ENC_ERR_RESOURCE_NOT_REGISTERED => "NV_ENC_ERR_RESOURCE_NOT_REGISTERED",
+        sys::NV_ENC_ERR_RESOURCE_NOT_MAPPED => "NV_ENC_ERR_RESOURCE_NOT_MAPPED",
+        _ => "an unknown NVENC status",
+    }
+}
+
+/// The error for an NVENC call that did not return `NV_ENC_SUCCESS`.
+fn nv_check(status: sys::NVENCSTATUS, call: &str) -> Result<()> {
+    if status == sys::NV_ENC_SUCCESS {
+        Ok(())
+    } else {
+        Err(PixelForgeError::Driver(format!(
+            "{call} returned {} ({status})",
+            status_name(status)
+        )))
+    }
+}
+
+/// The error for a CUDA call that did not return `CUDA_SUCCESS`, with the
+/// name the driver gives the result.
+fn cu_check(libs: &Libs, result: cuda::CUresult, call: &str) -> Result<()> {
+    if result == cuda::CUDA_SUCCESS {
+        return Ok(());
+    }
+    let mut name: *const std::ffi::c_char = std::ptr::null();
+    let named = unsafe { cu!(libs, get_error_name)(result, &mut name) } == cuda::CUDA_SUCCESS
+        && !name.is_null();
+    let name = if named {
+        unsafe { std::ffi::CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        "an unknown CUDA result".to_string()
+    };
+    Err(PixelForgeError::Driver(format!(
+        "{call} returned {name} ({result})"
+    )))
+}
+
 /// A CUDA context made current on this thread until dropped.
 struct Current<'a> {
     libs: &'a Libs,
@@ -115,7 +157,11 @@ struct Current<'a> {
 
 impl<'a> Current<'a> {
     fn push(libs: &'a Libs, context: cuda::CUcontext) -> Result<Self> {
-        cu_check(unsafe { cu!(libs, ctx_push)(context) }, "cuCtxPushCurrent")?;
+        cu_check(
+            libs,
+            unsafe { cu!(libs, ctx_push)(context) },
+            "cuCtxPushCurrent",
+        )?;
         Ok(Self { libs })
     }
 }
@@ -179,6 +225,8 @@ struct Job {
     /// The conversion into the slot, which the encode waits for.
     waits: Vec<TimelinePoint>,
     flags: u32,
+    /// Whether this frame recovers from an invalidation.
+    recovery: bool,
     pts: u64,
     queued: Instant,
     reply: oneshot::Sender<Result<EncodedPacket>>,
@@ -191,6 +239,12 @@ pub(crate) struct NvencEncoder {
     next: usize,
     submitted: u64,
     idr_pending: bool,
+    /// The next frame is the first after an invalidation that left a
+    /// reference: see `EncodedPacket::is_recovery_frame`.
+    recovery_pending: bool,
+    /// The frame the last key frame was, which no frame before it outlives
+    /// as a reference.
+    last_idr: u64,
     jobs: Option<mpsc::Sender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// A timeline that stays at 0: where a repeat's future is released,
@@ -225,6 +279,12 @@ impl NvencEncoder {
         if config.b_frames > 0 {
             return unsupported("no B-frames");
         }
+        if config.acknowledged_references {
+            return unsupported("no acknowledged references");
+        }
+        if config.quality_level > 6 {
+            return unsupported("7 quality levels, 0 to 6 (presets P1 to P7)");
+        }
         if !context.external().dmabuf {
             return unsupported("the device has no VK_KHR_external_memory_fd");
         }
@@ -234,13 +294,19 @@ impl NvencEncoder {
             BitDepth::Eight => (sys::NV_ENC_BUFFER_FORMAT_NV12, 1),
             BitDepth::Ten => (sys::NV_ENC_BUFFER_FORMAT_YUV420_10BIT, 2),
         };
-        let libs = Libs::get()?;
+        // The converter's rows are as wide as the frame, and NVENC wants a
+        // pitch that is a multiple of 4 bytes and 4:2:0 planes of whole rows.
         let (width, height) = (config.dimensions.width, config.dimensions.height);
+        if width % 2 != 0 || height % 2 != 0 || (width * bytes_per_sample) % 4 != 0 {
+            return unsupported("a 4:2:0 frame of even size whose rows are a multiple of 4 bytes");
+        }
+        let libs = Libs::get()?;
         let buffer_size = output.output_size(width, height) as vk::DeviceSize;
 
         let device = cuda_device(&libs, &context)?;
         let mut cu_context = std::ptr::null_mut();
         cu_check(
+            &libs,
             unsafe { cu!(libs, primary_ctx_retain)(&mut cu_context, device) },
             "cuDevicePrimaryCtxRetain",
         )?;
@@ -290,13 +356,10 @@ impl NvencEncoder {
             )
         }
         .map_err(PixelForgeError::vk("vkCreateSemaphore"))?;
-        let name = match config.codec {
-            Codec::H265 => "H.265",
-            _ => "AV1",
-        };
-        tracing::info!(
-            "Creating {name} encoder: {width}x{height}, chroma_format={:?}, on NVENC (split mode {})",
-            config.chroma_format,
+        tracing::debug!(
+            "NVENC {:?} {width}x{height} {:?}, split mode {}",
+            config.codec,
+            config.bit_depth,
             split_mode()
         );
         Ok(Self {
@@ -305,6 +368,8 @@ impl NvencEncoder {
             next: 0,
             submitted: 0,
             idr_pending: true,
+            recovery_pending: false,
+            last_idr: 0,
             jobs: Some(jobs),
             worker: Some(worker),
             done: TimelinePoint::new(semaphore, 0),
@@ -313,17 +378,22 @@ impl NvencEncoder {
 
     /// Queue an encode of `slot`, after `waits`.
     fn queue(&mut self, slot: usize, waits: Vec<TimelinePoint>) -> Result<EncodeFuture> {
-        let flags = if std::mem::take(&mut self.idr_pending) {
+        let idr = std::mem::take(&mut self.idr_pending);
+        let flags = if idr {
+            self.last_idr = self.submitted;
+            self.recovery_pending = false;
             sys::NV_ENC_PIC_FLAG_FORCEIDR | sys::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
         } else {
             0
         };
+        let recovery = std::mem::take(&mut self.recovery_pending);
         let (reply, rx) = oneshot::channel();
         self.session.busy.lock().expect("busy lock")[slot] += 1;
         let job = Job {
             slot,
             waits,
             flags,
+            recovery,
             pts: self.submitted,
             queued: Instant::now(),
             reply,
@@ -410,10 +480,21 @@ impl EncoderApi for NvencEncoder {
     fn request_idr(&mut self) {
         self.idr_pending = true;
     }
-    fn invalidate_reference_frames(&mut self, _first_lost_display_order: u64) -> bool {
-        // NVENC can drop references by timestamp; for now a loss is an IDR.
-        self.idr_pending = true;
-        false
+    fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool {
+        // NVENC drops the lost frame and every frame predicted from it, and
+        // predicts the next one from an older reference in its DPB, which
+        // holds the last `max_reference_frames` frames since the key frame.
+        let window = u64::from(self.config.max_reference_frames.max(1));
+        let oldest = self.last_idr.max(self.submitted.saturating_sub(window));
+        let survives = first_lost_display_order > oldest
+            && first_lost_display_order < self.submitted
+            && self.session.invalidate(first_lost_display_order).is_ok();
+        if survives {
+            self.recovery_pending = true;
+        } else {
+            self.idr_pending = true;
+        }
+        survives
     }
     fn acknowledge_reference(&mut self, _display_order: u64) {}
     fn set_color(&mut self, color: StreamColor) -> Result<()> {
@@ -446,8 +527,11 @@ fn run(session: Arc<Session>, jobs: mpsc::Receiver<Job>) {
             .iter()
             .try_for_each(|point| session.vulkan.wait_point(*point))
             .and_then(|()| session.encode(&job));
-        session.release(job.slot);
+        // The packet first, so a flush that sees the slot free finds every
+        // future resolved.
+        let slot = job.slot;
         let _ = job.reply.send(result);
+        session.release(slot);
     }
 }
 
@@ -461,20 +545,23 @@ fn cuda_device(libs: &Libs, context: &VideoContext) -> Result<cuda::CUdevice> {
             .get_physical_device_properties2(context.physical_device(), &mut properties)
     };
     let uuid = id.device_uuid;
-    cu_check(unsafe { cu!(libs, init)(0) }, "cuInit")?;
+    cu_check(libs, unsafe { cu!(libs, init)(0) }, "cuInit")?;
     let mut count = 0;
     cu_check(
+        libs,
         unsafe { cu!(libs, device_get_count)(&mut count) },
         "cuDeviceGetCount",
     )?;
     for ordinal in 0..count {
         let mut device = 0;
         cu_check(
+            libs,
             unsafe { cu!(libs, device_get)(&mut device, ordinal) },
             "cuDeviceGet",
         )?;
         let mut cu_uuid = cuda::CUuuid { bytes: [0; 16] };
         cu_check(
+            libs,
             unsafe { cu!(libs, device_get_uuid)(&mut cu_uuid, device) },
             "cuDeviceGetUuid",
         )?;
@@ -497,6 +584,23 @@ fn split_mode() -> u32 {
         Ok("2") => sys::NV_ENC_SPLIT_TWO_FORCED_MODE,
         Ok("3") => sys::NV_ENC_SPLIT_THREE_FORCED_MODE,
         _ => sys::NV_ENC_SPLIT_AUTO_MODE,
+    }
+}
+
+/// Frames from one key frame to the next: `gop_size`, where 0 is none.
+fn gop_length(config: &EncodeConfig) -> u32 {
+    match config.gop_size {
+        0 => sys::NVENC_INFINITE_GOPLENGTH,
+        frames => frames,
+    }
+}
+
+/// How many references a frame predicts from: `active_reference_frames`,
+/// or NVENC's choice.
+fn references(config: &EncodeConfig) -> sys::NV_ENC_NUM_REF_FRAMES {
+    match config.active_reference_frames {
+        Some(n) => n.clamp(1, 7),
+        None => sys::NV_ENC_NUM_REF_FRAMES_AUTOSELECT,
     }
 }
 
@@ -570,7 +674,9 @@ fn apply(nv: &mut sys::NV_ENC_CONFIG, config: &EncodeConfig) {
         match config.codec {
             Codec::H265 => {
                 let hevc = &mut nv.encodeCodecConfig.hevcConfig;
-                hevc.idrPeriod = sys::NVENC_INFINITE_GOPLENGTH;
+                hevc.idrPeriod = gop_length(config);
+                hevc.maxNumRefFramesInDPB = config.max_reference_frames.min(16);
+                hevc.numRefL0 = references(config);
                 hevc.set_repeatSPSPPS(1);
                 hevc.set_chromaFormatIDC(1);
                 hevc.inputBitDepth = depth;
@@ -587,7 +693,9 @@ fn apply(nv: &mut sys::NV_ENC_CONFIG, config: &EncodeConfig) {
             }
             Codec::AV1 => {
                 let av1 = &mut nv.encodeCodecConfig.av1Config;
-                av1.idrPeriod = sys::NVENC_INFINITE_GOPLENGTH;
+                av1.idrPeriod = gop_length(config);
+                av1.maxNumRefFramesInDPB = config.max_reference_frames.min(7);
+                av1.numFwdRefs = references(config);
                 av1.set_repeatSeqHdr(1);
                 av1.set_chromaFormatIDC(1);
                 av1.set_outputAnnexBFormat(0);
@@ -618,6 +726,41 @@ impl Session {
             "nvEncOpenEncodeSessionEx",
         )?;
 
+        // A GPU without this codec's encoder cannot take this stream at all.
+        let mut count = 0;
+        nv_check(
+            unsafe { nv!(libs, nvEncGetEncodeGUIDCount)(self.encoder, &mut count) },
+            "nvEncGetEncodeGUIDCount",
+        )?;
+        let mut guids = vec![
+            sys::GUID {
+                Data1: 0,
+                Data2: 0,
+                Data3: 0,
+                Data4: [0; 8]
+            };
+            count as usize
+        ];
+        let mut listed = 0;
+        nv_check(
+            unsafe {
+                nv!(libs, nvEncGetEncodeGUIDs)(self.encoder, guids.as_mut_ptr(), count, &mut listed)
+            },
+            "nvEncGetEncodeGUIDs",
+        )?;
+        let same = |a: &sys::GUID, b: &sys::GUID| {
+            (a.Data1, a.Data2, a.Data3, a.Data4) == (b.Data1, b.Data2, b.Data3, b.Data4)
+        };
+        if !guids[..listed as usize]
+            .iter()
+            .any(|guid| same(guid, &codec))
+        {
+            return Err(PixelForgeError::NoSuitableDevice(format!(
+                "NVENC: this GPU does not encode {:?}",
+                config.codec
+            )));
+        }
+
         let preset_guid = preset(config.quality_level);
         let tuning_info = tuning(config.encoder_tuning_mode);
         let mut preset: sys::NV_ENC_PRESET_CONFIG = unsafe { std::mem::zeroed() };
@@ -646,7 +789,7 @@ impl Session {
             (_, BitDepth::Ten) => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
             _ => NV_ENC_HEVC_PROFILE_MAIN_GUID,
         };
-        nv.gopLength = sys::NVENC_INFINITE_GOPLENGTH;
+        nv.gopLength = gop_length(config);
         nv.frameIntervalP = 1;
         apply(nv, config);
 
@@ -749,11 +892,12 @@ impl Session {
         if imported != cuda::CUDA_SUCCESS {
             // CUDA takes the fd only on success.
             unsafe { close_fd(fd) };
-            return cu_check(imported, "cuImportExternalMemory");
+            return cu_check(libs, imported, "cuImportExternalMemory");
         }
         let mut mapping: cuda::CUDA_EXTERNAL_MEMORY_BUFFER_DESC = unsafe { std::mem::zeroed() };
         mapping.size = size;
         cu_check(
+            libs,
             unsafe {
                 cu!(libs, external_memory_get_mapped_buffer)(
                     &mut slot.cuda_pointer,
@@ -792,22 +936,29 @@ impl Session {
     /// Free what `make_slot` made of a slot, in reverse.
     fn free_slot(&self, slot: &Slot) {
         let libs = &self.libs;
-        let current = Current::push(libs, self.context);
-        unsafe {
-            if !slot.bitstream.is_null() {
-                nv!(libs, nvEncDestroyBitstreamBuffer)(self.encoder, slot.bitstream);
-            }
-            if !slot.registered.is_null() {
-                nv!(libs, nvEncUnregisterResource)(self.encoder, slot.registered);
-            }
-            if slot.cuda_pointer != 0 {
-                cu!(libs, mem_free)(slot.cuda_pointer);
-            }
-            if !slot.cuda_memory.is_null() {
-                cu!(libs, destroy_external_memory)(slot.cuda_memory);
+        match Current::push(libs, self.context) {
+            // Destroying them needs the context current.
+            Err(e) => tracing::warn!("NVENC: leaking a slot's CUDA and NVENC resources: {e}"),
+            Ok(current) => {
+                unsafe {
+                    if !slot.bitstream.is_null() {
+                        nv!(libs, nvEncDestroyBitstreamBuffer)(self.encoder, slot.bitstream);
+                    }
+                    if !slot.registered.is_null() {
+                        nv!(libs, nvEncUnregisterResource)(self.encoder, slot.registered);
+                    }
+                    // CUDA's interop guide: a mapped buffer is freed with
+                    // cuMemFree, before its external memory is destroyed.
+                    if slot.cuda_pointer != 0 {
+                        cu!(libs, mem_free)(slot.cuda_pointer);
+                    }
+                    if !slot.cuda_memory.is_null() {
+                        cu!(libs, destroy_external_memory)(slot.cuda_memory);
+                    }
+                }
+                drop(current);
             }
         }
-        drop(current);
         let device = self.vulkan.device();
         unsafe {
             device.destroy_buffer(slot.buffer, None);
@@ -853,7 +1004,7 @@ impl Session {
         Ok(EncodedPacket {
             data,
             frame_type,
-            is_recovery_frame: false,
+            is_recovery_frame: job.recovery && frame_type != FrameType::Idr,
             asks_acknowledgement: false,
             pts: job.pts,
             dts: job.pts as i64,
@@ -916,6 +1067,18 @@ impl Session {
             return Err(PixelForgeError::Driver("NVENC wrote no bytes".to_string()));
         }
         Ok((data, frame_type))
+    }
+
+    /// Drop the frame shown as `pts` and every frame predicted from it from
+    /// the references.
+    fn invalidate(&self, pts: u64) -> Result<()> {
+        let libs = &self.libs;
+        let _params = self.params.lock().expect("params lock");
+        let _current = Current::push(libs, self.context)?;
+        nv_check(
+            unsafe { nv!(libs, nvEncInvalidateRefFrames)(self.encoder, pts) },
+            "nvEncInvalidateRefFrames",
+        )
     }
 
     /// Hand the session `config`'s rate control, frame rate and colour;
