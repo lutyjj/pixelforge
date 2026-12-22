@@ -184,6 +184,7 @@ fn nvenc_matches_vulkan_video() -> TestResult {
             let ours = decode_yuv(&context, codec, depth, &ours)?;
             let theirs = decode_yuv(&context, codec, depth, &theirs)?;
             assert_eq!(ours.len(), FRAMES as usize, "{codec:?} {depth:?} frames");
+            assert_eq!(theirs.len(), FRAMES as usize, "{codec:?} {depth:?} frames");
             for (n, ((ay, auv), (by, buv))) in ours.iter().zip(&theirs).enumerate() {
                 let py = psnr(ay, by, peak);
                 let puv = psnr(auv, buv, peak);
@@ -456,6 +457,55 @@ fn nvenc_pipelines_frames_and_reconfigures() -> TestResult {
     }
     let vbr_decoded = decode_yuv(&h265, Codec::H265, BitDepth::Eight, &vbr_stream)?;
     assert_eq!(vbr_decoded.len(), 4, "VBR frames decoded");
+    Ok(())
+}
+
+/// With a finite GOP, driver-periodic IDRs anchor the invalidation
+/// window: a loss just after a periodic IDR recovers, a loss covering
+/// every frame since that IDR forces a new one.
+#[test]
+#[ignore = "requires an NVIDIA GPU with NVENC"]
+fn nvenc_periodic_gop_idrs_anchor_invalidation() -> TestResult {
+    let context = context(Codec::H265)?;
+    let Some(mut encoder) = nvenc(
+        &context,
+        config(Codec::H265, BitDepth::Eight, EncoderBackend::Nvenc)
+            .with_gop_size(4)
+            .with_max_reference_frames(4),
+        "nvenc_periodic_gop_idrs_anchor_invalidation",
+    )?
+    else {
+        return Ok(());
+    };
+    let mut types = Vec::new();
+    for n in 0..6 {
+        types.push(encode_frame(&context, &mut encoder, n)?.frame_type);
+    }
+    assert_eq!(types[0], FrameType::Idr, "first frame is an IDR");
+    assert_eq!(types[4], FrameType::Idr, "frame 4 is a periodic IDR");
+    for (n, ty) in types.iter().enumerate() {
+        if n != 0 && n != 4 {
+            assert_ne!(*ty, FrameType::Idr, "frame {n} is not an IDR");
+        }
+    }
+    // Frame 5 is the only frame after the periodic IDR; losing it leaves
+    // the IDR to predict from, so the next frame recovers without an IDR.
+    assert!(encoder.invalidate_reference_frames(5));
+    let recovery = encode_frame(&context, &mut encoder, 6)?;
+    assert!(recovery.is_recovery_frame, "frame 6 recovers from the IDR");
+    assert_ne!(recovery.frame_type, FrameType::Idr);
+    // Encode past the window so every frame since the IDR is covered by
+    // the loss, then invalidate the IDR itself: nothing survives.
+    for n in 7..10 {
+        encode_frame(&context, &mut encoder, n)?;
+    }
+    assert!(!encoder.invalidate_reference_frames(4));
+    assert_eq!(
+        encode_frame(&context, &mut encoder, 10)?.frame_type,
+        FrameType::Idr,
+        "loss covering the whole window forces an IDR"
+    );
+    encoder.flush()?;
     Ok(())
 }
 

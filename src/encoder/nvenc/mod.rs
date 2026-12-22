@@ -584,4 +584,29 @@ mod tests {
         context.wait_point(released)?;
         Ok(())
     }
+
+    /// The default creation path takes GPU-side external timeline sync
+    /// where the device exports timeline `OPAQUE_FD` semaphores.
+    #[test]
+    #[ignore = "requires an NVIDIA GPU with NVENC"]
+    fn external_sync_is_enabled_by_default() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        crate::test_logging::init();
+        let context = VideoContextBuilder::new()
+            .require_encode(Codec::H265)
+            .build()?;
+        let config = EncodeConfig::h265(320, 240).with_backend(EncoderBackend::Nvenc);
+        let plan = crate::encoder::source::plan(&context, &config)?;
+        match NvencEncoder::create_with_sync(context, config, &plan, true) {
+            Ok(encoder) => {
+                assert!(
+                    encoder.session.external_semaphore().is_some(),
+                    "timeline OPAQUE_FD export should enable GPU sync"
+                );
+                Ok(())
+            }
+            Err(PixelForgeError::NoSuitableDevice(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
