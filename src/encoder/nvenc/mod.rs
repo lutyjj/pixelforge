@@ -113,6 +113,9 @@ fn status_name(status: sys::NVENCSTATUS) -> &'static str {
         sys::NV_ENC_ERR_RESOURCE_REGISTER_FAILED => "NV_ENC_ERR_RESOURCE_REGISTER_FAILED",
         sys::NV_ENC_ERR_RESOURCE_NOT_REGISTERED => "NV_ENC_ERR_RESOURCE_NOT_REGISTERED",
         sys::NV_ENC_ERR_RESOURCE_NOT_MAPPED => "NV_ENC_ERR_RESOURCE_NOT_MAPPED",
+        sys::NV_ENC_ERR_EVENT_NOT_REGISTERD => "NV_ENC_ERR_EVENT_NOT_REGISTERD",
+        sys::NV_ENC_ERR_NEED_MORE_OUTPUT => "NV_ENC_ERR_NEED_MORE_OUTPUT",
+        sys::NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY => "NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY",
         _ => "an unknown NVENC status",
     }
 }
@@ -598,8 +601,13 @@ fn gop_length(config: &EncodeConfig) -> u32 {
 /// How many references a frame predicts from: `active_reference_frames`,
 /// or NVENC's choice.
 fn references(config: &EncodeConfig) -> sys::NV_ENC_NUM_REF_FRAMES {
+    // nvEncodeAPI.h: up to 7 for H.265's L0, up to 4 forward for AV1.
+    let most = match config.codec {
+        Codec::AV1 => 4,
+        _ => 7,
+    };
     match config.active_reference_frames {
-        Some(n) => n.clamp(1, 7),
+        Some(n) => n.clamp(1, most),
         None => sys::NV_ENC_NUM_REF_FRAMES_AUTOSELECT,
     }
 }

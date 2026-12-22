@@ -107,8 +107,10 @@ fn decode_luma(
         let y = readback.download(&frame)?.y;
         frames.push(match depth {
             BitDepth::Ten => y
-                .chunks_exact(2)
-                .map(|s| u16::from_le_bytes([s[0], s[1]]) >> 6)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|s| u16::from_le_bytes(*s) >> 6)
                 .collect(),
             _ => y.iter().map(|&s| u16::from(s)).collect(),
         });
