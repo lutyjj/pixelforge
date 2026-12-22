@@ -117,7 +117,10 @@ pub(crate) fn target_space(color: &StreamColor) -> Option<(ColorSpec, ColorRange
 }
 
 /// The YUV the colour converter has to write for this encoder.
-fn shader_output(chroma_format: ChromaFormat, bit_depth: BitDepth) -> Option<OutputFormat> {
+pub(crate) fn shader_output(
+    chroma_format: ChromaFormat,
+    bit_depth: BitDepth,
+) -> Option<OutputFormat> {
     match (chroma_format, bit_depth) {
         (ChromaFormat::Yuv420, BitDepth::Eight) => Some(OutputFormat::NV12),
         (ChromaFormat::Yuv420, BitDepth::Ten) => Some(OutputFormat::P010),

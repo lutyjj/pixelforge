@@ -3,12 +3,14 @@
 
 use ash::vk;
 
-use super::codec::{CodecEncoder, EncoderCommon, VideoCodec};
+use super::codec::{CodecEncoder, VideoCodec};
 use super::frame::{Frame, FrameSource, InputSlot};
 use super::input::{FrameInput, FrameSync, SourceOwnership};
 use super::source::{Conversion, Source, plan};
 use super::source_image::SourceImage;
-use super::{Codec, EncodeConfig, EncodeFuture, FrameRate, RateControl, StreamColor};
+use super::{
+    Codec, EncodeConfig, EncodeFuture, EncoderBackend, FrameRate, RateControl, StreamColor,
+};
 use crate::converter::ColorConverter;
 use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
@@ -30,10 +32,28 @@ pub(crate) fn next_encoder_id() -> u64 {
 /// One blanket impl covers all codecs, so [`Encoder`] can hold any of them
 /// behind a single boxed pointer instead of an enum that re-dispatches by hand.
 pub(crate) trait EncoderApi: Send {
-    fn common(&self) -> &EncoderCommon;
+    /// The configuration in use: the one the encoder was made with, with the
+    /// rate control and frame rate set since.
+    fn config(&self) -> &EncodeConfig;
+    /// How many frames were submitted.
+    fn frames_submitted(&self) -> u64;
+    /// The pipeline slot the next frame goes into.
+    fn next_slot(&self) -> usize;
+    /// How many pipeline slots there are.
+    #[cfg_attr(not(feature = "dmabuf"), allow(dead_code))]
+    fn slot_count(&self) -> usize;
+    /// The video profile a DMA-BUF image is made for, so the encode can read
+    /// it; `None` for a backend that encodes without Vulkan Video.
+    #[cfg_attr(not(feature = "dmabuf"), allow(dead_code))]
+    fn video_profile(&self) -> Option<vk::VideoProfileInfoKHR<'_>>;
+    /// The next slot's input image; null for a backend without one.
     fn input_image(&self) -> vk::Image;
+    /// Where the colour converter writes the next frame. Waits until the
+    /// slot's previous encode is done with it.
+    fn conversion_target(&mut self) -> ConversionTarget;
     fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
-    fn encode_frame_now(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
+    /// Encode the frame slot `last` holds again, see [`Encoder::repeat`].
+    fn repeat_frame(&mut self, last: usize) -> Result<EncodeFuture>;
     fn flush(&mut self) -> Result<()>;
     fn request_idr(&mut self);
     fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool;
@@ -43,18 +63,42 @@ pub(crate) trait EncoderApi: Send {
     fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32);
 }
 
+/// Where the colour converter writes a frame for the backend to encode.
+pub(crate) enum ConversionTarget {
+    /// A Vulkan Video input image.
+    Video(vk::Image),
+    /// A buffer of packed planes, which NVENC reads through CUDA.
+    #[cfg(feature = "nvenc")]
+    Buffer(vk::Buffer),
+}
+
 impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
-    fn common(&self) -> &EncoderCommon {
-        &self.common
+    fn config(&self) -> &EncodeConfig {
+        &self.common.config
+    }
+    fn frames_submitted(&self) -> u64 {
+        self.common.input_frame_num
+    }
+    fn next_slot(&self) -> usize {
+        self.common.pipeline.next_index()
+    }
+    fn slot_count(&self) -> usize {
+        self.common.pipeline.slot_count()
+    }
+    fn video_profile(&self) -> Option<vk::VideoProfileInfoKHR<'_>> {
+        Some(*self.common.profile.info())
     }
     fn input_image(&self) -> vk::Image {
         CodecEncoder::input_image(self)
     }
+    fn conversion_target(&mut self) -> ConversionTarget {
+        ConversionTarget::Video(CodecEncoder::input_image(self))
+    }
+    fn repeat_frame(&mut self, last: usize) -> Result<EncodeFuture> {
+        repeat_vulkan(self, last)
+    }
     fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture> {
         CodecEncoder::encode_frame(self, input, sync)
-    }
-    fn encode_frame_now(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture> {
-        CodecEncoder::encode_frame_now(self, input, sync)
     }
     fn flush(&mut self) -> Result<()> {
         CodecEncoder::flush(self)
@@ -77,6 +121,49 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
     fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32) {
         CodecEncoder::set_frame_rate(self, frame_rate, virtual_buffer_size_ms)
     }
+}
+
+/// [`Encoder::repeat`] for a Vulkan Video encoder: encode the frame slot
+/// `last` holds again.
+fn repeat_vulkan<C: VideoCodec>(
+    encoder: &mut CodecEncoder<C>,
+    last: usize,
+) -> Result<EncodeFuture> {
+    let common = &encoder.common;
+    // The encode writes nothing into its own slot's image, so the frame
+    // stays where it is for the next repeat.
+    let other_slot = last != common.pipeline.next_index();
+    let input = if other_slot {
+        let slot = common.pipeline.slot(last);
+        FrameInput::Direct {
+            image: slot.input_image,
+            view: slot.input_image_view,
+            extent: vk::Extent2D {
+                width: common.aligned_width,
+                height: common.aligned_height,
+            },
+            ownership: SourceOwnership {
+                old_layout: vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
+                acquire_from: None,
+                release_to: None,
+                final_layout: vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
+            },
+        }
+    } else {
+        FrameInput::InPlace
+    };
+    // Encoded now, with the frames that wait before it: no frame arrives
+    // after it to end their group, and its source may be another slot's
+    // image.
+    let future = encoder.encode_frame_now(input, FrameSync::default())?;
+    if other_slot {
+        // The next frame may be written into that slot's image.
+        encoder
+            .common
+            .context
+            .wait_point(future.source_released())?;
+    }
+    Ok(future)
 }
 
 /// Video encoder supporting multiple codecs.
@@ -127,9 +214,10 @@ impl Encoder {
         }
         let converter = plan
             .converter
+            .clone()
             .map(|c| ColorConverter::new(context.clone(), c))
             .transpose()?;
-        let inner = create_codec_encoder(&context, &config, plan.rgb_input)?;
+        let inner = create_codec_encoder(&context, &config, &plan)?;
         tracing::debug!(
             "{:?} encoder, {:?} source, conversion {:?}",
             config.codec,
@@ -168,7 +256,7 @@ impl Encoder {
     /// The rate control the encoder uses now: the one it was made with, or
     /// the last one [`Self::set_rate_control`] set.
     pub fn rate_control(&self) -> RateControl {
-        self.inner.common().config.rate_control
+        self.inner.config().rate_control
     }
 
     /// Change the bitrate from the next frame encoded on, with no key frame.
@@ -232,7 +320,7 @@ impl Encoder {
 
     /// The frame rate the encoder budgets each frame for now.
     pub fn frame_rate(&self) -> FrameRate {
-        self.inner.common().config.frame_rate
+        self.inner.config().frame_rate
     }
 
     /// The encoder's input image for the next frame, to write it in place.
@@ -315,7 +403,7 @@ impl Encoder {
                     .to_string(),
             ));
         }
-        let frame_slot = self.inner.common().pipeline.next_index();
+        let frame_slot = self.inner.next_slot();
 
         #[cfg_attr(not(feature = "dmabuf"), allow(unused_mut))]
         let mut sync = FrameSync {
@@ -332,7 +420,7 @@ impl Encoder {
                     Some(files) => files,
                     files @ None => files.insert(super::external::SyncFiles::new(
                         &self.context,
-                        self.inner.common().pipeline.slot_count(),
+                        self.inner.slot_count(),
                     )?),
                 };
                 if let Some(fence) = frame.wait_sync_file {
@@ -405,13 +493,28 @@ impl Encoder {
     ) -> Result<EncodeFuture> {
         // This waits until the slot is free, so the conversion never writes
         // into an image that an earlier encode still reads.
-        let target = self.inner.input_image();
+        let target = self.inner.conversion_target();
         let converter = self
             .converter
             .as_mut()
             .expect("a shader conversion has a converter");
-        let converted =
-            converter.convert_with(image, ownership, target, &sync.waits, &sync.release_signals)?;
+        let converted = match target {
+            ConversionTarget::Video(image_target) => converter.convert_with(
+                image,
+                ownership,
+                image_target,
+                &sync.waits,
+                &sync.release_signals,
+            )?,
+            #[cfg(feature = "nvenc")]
+            ConversionTarget::Buffer(buffer) => converter.convert_into_buffer(
+                image,
+                ownership,
+                buffer,
+                &sync.waits,
+                &sync.release_signals,
+            )?,
+        };
         let mut future = self.inner.encode_frame(
             FrameInput::InPlace,
             FrameSync {
@@ -443,38 +546,8 @@ impl Encoder {
             ));
         };
         self.ticket += 1;
-        let common = self.inner.common();
-        // The encode writes nothing into its own slot's image, so the frame
-        // stays where it is for the next repeat.
-        let other_slot = last != common.pipeline.next_index();
-        let input = if other_slot {
-            let slot = common.pipeline.slot(last);
-            FrameInput::Direct {
-                image: slot.input_image,
-                view: slot.input_image_view,
-                extent: vk::Extent2D {
-                    width: common.aligned_width,
-                    height: common.aligned_height,
-                },
-                ownership: SourceOwnership {
-                    old_layout: vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
-                    acquire_from: None,
-                    release_to: None,
-                    final_layout: vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
-                },
-            }
-        } else {
-            FrameInput::InPlace
-        };
-        // Encoded now, with the frames that wait before it: no frame arrives
-        // after it to end their group, and its source may be another slot's
-        // image.
-        let mut future = self.inner.encode_frame_now(input, FrameSync::default())?;
+        let mut future = self.inner.repeat_frame(last)?;
         future.pts_offset = self.pts_offset;
-        if other_slot {
-            // The next frame may be written into that slot's image.
-            self.context.wait_point(future.source_released())?;
-        }
         Ok(future)
     }
 
@@ -639,13 +712,13 @@ impl Encoder {
     /// going.
     fn rebuild(&mut self, config: EncodeConfig) -> Result<()> {
         self.inner.flush()?;
-        let encoded = self.inner.common().input_frame_num;
+        let encoded = self.inner.frames_submitted();
         let mut next = Self::new(self.context.clone(), config)?;
         // Made with the rate control the encoder was made with, it goes on
         // with the one set since, which was checked against that.
         next.inner.set_rate_control(self.rate_control());
         // And with the frame rate and leaky bucket set since.
-        let current = &self.inner.common().config;
+        let current = self.inner.config();
         next.inner
             .set_frame_rate(current.frame_rate, current.virtual_buffer_size_ms);
         next.pts_offset = self.pts_offset + encoded;
@@ -667,11 +740,31 @@ impl Encoder {
     }
 }
 
+/// The backend [`EncodeConfig::backend`] asks for: NVENC where it can encode
+/// this stream (with `Auto`, where the driver has it), Vulkan Video
+/// otherwise.
 fn create_codec_encoder(
     context: &VideoContext,
     config: &EncodeConfig,
-    rgb_input: Option<crate::converter::RgbFormat>,
+    plan: &super::source::Plan,
 ) -> Result<Box<dyn EncoderApi>> {
+    #[cfg(feature = "nvenc")]
+    if config.backend != EncoderBackend::Vulkan {
+        match super::nvenc::NvencEncoder::create(context.clone(), config.clone(), plan) {
+            Ok(encoder) => return Ok(Box::new(encoder)),
+            Err(e) if config.backend == EncoderBackend::Auto => {
+                tracing::info!("NVENC cannot encode this stream ({e}); using Vulkan Video");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(feature = "nvenc"))]
+    if config.backend == EncoderBackend::Nvenc {
+        return Err(PixelForgeError::InvalidInput(
+            "NVENC was asked for, but pixelforge was built without the nvenc feature".to_string(),
+        ));
+    }
+    let rgb_input = plan.rgb_input;
     let context = context.clone();
     let config = config.clone();
     Ok(match config.codec {

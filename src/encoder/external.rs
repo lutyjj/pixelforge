@@ -914,7 +914,7 @@ impl Encoder {
                 width: self.config().dimensions.width,
                 height: self.config().dimensions.height,
             },
-            profile: Some(*self.inner().common().profile.info()),
+            profile: self.inner().video_profile(),
             owner: (self.id(), self.generation()),
             plan: self.input_plan()?,
         })

@@ -30,11 +30,15 @@ default = []
 dmabuf = []
 # PyroWave, an intra-only wavelet codec on compute shaders (src/pyrowave).
 pyrowave = []
+# NVENC through CUDA (src/encoder/nvenc), loaded at run time; it shares the
+# DMA-BUF feature's external memory extension.
+nvenc = ["dmabuf", "dep:libloading"]
 
 [dependencies]
 ash = { package = "pixelforge-ash", version = "0.38.1", features = ["loaded"] }
 futures-channel = { version = "0.3", default-features = false, features = ["std"] }
 futures-core = { version = "0.3", default-features = false }
+libloading = { version = "0.8", optional = true }
 thiserror = "2.0"
 tracing = "0.1"
 

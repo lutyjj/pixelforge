@@ -68,6 +68,7 @@
 //! |---------|-------------|
 //! | `dmabuf` | DMA-BUF input and sync_file fences (Linux only). Enables, where the device has them, `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_KHR_external_semaphore_fd` and `VK_EXT_queue_family_foreign`. |
 //! | `pyrowave` | The [PyroWave](https://github.com/Themaister/pyrowave) codec (`pixelforge::pyrowave`), see [PyroWave](#pyrowave) below. |
+//! | `nvenc` | H.265 and AV1 on NVIDIA's encoder through CUDA, chosen with [`EncoderBackend`]: it splits each frame across the GPU's encoders where it has more than one, which Vulkan Video does not. It loads `libcuda.so.1` and `libnvidia-encode.so.1` when an encoder is made, and turns on `dmabuf` for its external memory. |
 //!
 //! To enable DMA-BUF support:
 //!
@@ -568,7 +569,7 @@ pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, D
 pub use encoder::{
     BFrameReferences, BFrameSupport, BitDepth, ChromaFormat, Codec, ColorDescription, Dimensions,
     EncodeConfig, EncodeContentHint, EncodeFuture, EncodeUsageHint, EncodedPacket, Encoder,
-    EncoderTuningMode, Frame, FrameRate, FrameType, MAX_B_FRAMES, RateControl,
+    EncoderBackend, EncoderTuningMode, Frame, FrameRate, FrameType, MAX_B_FRAMES, RateControl,
 };
 pub use encoder::{
     Conversion, ConversionPreference, Handoff, InputSlot, RgbSource, Source, SourceImage,

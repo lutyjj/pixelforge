@@ -261,6 +261,7 @@ dependencies = [
  "env_logger",
  "futures-channel",
  "futures-core",
+ "libloading",
  "pixelforge-ash",
  "pollster",
  "thiserror",

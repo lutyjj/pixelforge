@@ -259,6 +259,25 @@ impl From<EncodeContentHint> for vk::VideoEncodeContentFlagsKHR {
     }
 }
 
+/// The engine that encodes a stream.
+///
+/// NVENC needs the `nvenc` feature, an NVIDIA device with its driver's
+/// `libcuda.so.1` and `libnvidia-encode.so.1`, an RGB source the colour
+/// converter turns into YUV, and an H.265 or AV1 4:2:0 stream. It encodes
+/// what the converter writes, read through CUDA, and splits each frame
+/// across the GPU's encoders where it has more than one (split-frame
+/// encoding), which Vulkan Video cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncoderBackend {
+    /// NVENC where it can encode the stream, Vulkan Video otherwise.
+    #[default]
+    Auto,
+    /// Vulkan Video.
+    Vulkan,
+    /// NVENC; an error where it cannot encode the stream.
+    Nvenc,
+}
+
 /// Encoder tuning modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EncoderTuningMode {
@@ -506,6 +525,8 @@ pub struct EncodeConfig {
     pub encoder_tuning_mode: EncoderTuningMode,
     /// The driver's quality level; see [`Self::with_quality_level`].
     pub quality_level: u32,
+    /// Which engine encodes; see [`Self::with_backend`].
+    pub backend: EncoderBackend,
 }
 
 impl EncodeConfig {
@@ -539,6 +560,7 @@ impl EncodeConfig {
             encode_content_hint: EncodeContentHint::Default,
             encoder_tuning_mode: EncoderTuningMode::Default,
             quality_level: 0,
+            backend: EncoderBackend::Auto,
         }
     }
 
@@ -735,9 +757,19 @@ impl EncodeConfig {
         self.quality_level = level;
         self
     }
+
+    /// Choose the engine that encodes. [`EncoderBackend::Auto`], the
+    /// default, takes NVENC where it can encode the stream and Vulkan Video
+    /// everywhere else.
+    pub fn with_backend(mut self, backend: EncoderBackend) -> Self {
+        self.backend = backend;
+        self
+    }
 }
 
 pub use api::Encoder;
+#[cfg(feature = "nvenc")]
+mod nvenc;
 pub use bframes::{BFrameReferences, BFrameSupport, MAX_B_FRAMES};
 pub use frame::{Frame, InputSlot};
 pub use pipeline::EncodeFuture;

@@ -358,6 +358,10 @@ enum Target {
     /// A luma image and an interleaved chroma image, in `GENERAL`.
     #[cfg(feature = "pyrowave")]
     Planes { luma: vk::Image, chroma: vk::Image },
+    /// The caller's buffer, written as the shader writes its own: the packed
+    /// planes, for an encoder that reads memory rather than an image.
+    #[cfg(feature = "nvenc")]
+    Buffer(vk::Buffer),
 }
 
 /// GPU-based color format converter.
@@ -763,6 +767,28 @@ impl ColorConverter {
         )
     }
 
+    /// As [`Self::convert_with`], into `buffer` rather than an image: the
+    /// luma plane and then the interleaved chroma plane, each row `width`
+    /// samples long, as [`OutputFormat::output_size`] counts them. For an
+    /// encoder that reads memory, such as NVENC through CUDA.
+    #[cfg(feature = "nvenc")]
+    pub(crate) fn convert_into_buffer(
+        &mut self,
+        src_image: vk::Image,
+        ownership: SourceOwnership,
+        buffer: vk::Buffer,
+        waits: &[vk::SemaphoreSubmitInfo<'static>],
+        extra_signals: &[vk::SemaphoreSubmitInfo<'static>],
+    ) -> Result<TimelinePoint> {
+        self.convert(
+            src_image,
+            ownership,
+            Target::Buffer(buffer),
+            waits,
+            extra_signals,
+        )
+    }
+
     fn convert(
         &mut self,
         src_image: vk::Image,
@@ -776,6 +802,13 @@ impl ColorConverter {
         let src_view = self.create_src_view(src_image)?;
 
         let device = self.context.device();
+        // Where the shader writes: the caller's buffer, or the converter's
+        // own one, which a copy then takes into the target image.
+        let output = match &target {
+            #[cfg(feature = "nvenc")]
+            Target::Buffer(buffer) => *buffer,
+            _ => self.output_buffer,
+        };
 
         // Reset and record command buffer.
         unsafe {
@@ -814,7 +847,7 @@ impl ColorConverter {
                 .output_size(self.config.width, self.config.height);
             device.cmd_fill_buffer(
                 self.command_buffer,
-                self.output_buffer,
+                output,
                 0,
                 output_size as vk::DeviceSize,
                 0,
@@ -824,7 +857,7 @@ impl ColorConverter {
             let fill_barrier = vk::BufferMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
-                .buffer(self.output_buffer)
+                .buffer(output)
                 .size(vk::WHOLE_SIZE);
 
             device.cmd_pipeline_barrier(
@@ -849,7 +882,7 @@ impl ColorConverter {
                 .image_view(src_view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let buffer_info = [vk::DescriptorBufferInfo::default()
-                .buffer(self.output_buffer)
+                .buffer(output)
                 .offset(0)
                 .range(self.output_buffer_size as vk::DeviceSize)];
             let writes = [
@@ -914,7 +947,7 @@ impl ColorConverter {
             let output_buffer_barrier = vk::BufferMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .buffer(self.output_buffer)
+                .buffer(output)
                 .size(vk::WHOLE_SIZE);
 
             device.cmd_pipeline_barrier(
@@ -995,6 +1028,10 @@ impl ColorConverter {
                         &[target_barrier_to_encode],
                     );
                 }
+                // The semaphore the submission signals makes the shader's
+                // writes available to whoever waits for it.
+                #[cfg(feature = "nvenc")]
+                Target::Buffer(_) => {}
                 #[cfg(feature = "pyrowave")]
                 Target::Planes { luma, chroma } => {
                     // The planes stay in GENERAL, where copies may write

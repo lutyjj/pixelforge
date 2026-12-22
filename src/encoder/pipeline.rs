@@ -74,6 +74,22 @@ pub struct EncodeFuture {
 }
 
 impl EncodeFuture {
+    /// A future for a packet another backend sends on `rx`, whose source is
+    /// free again after `released`.
+    #[cfg(feature = "nvenc")]
+    pub(crate) fn new(
+        rx: oneshot::Receiver<Result<EncodedPacket>>,
+        released: TimelinePoint,
+    ) -> Self {
+        Self {
+            rx,
+            released,
+            pts_offset: 0,
+            #[cfg(feature = "dmabuf")]
+            release_sync_file: None,
+        }
+    }
+
     /// The point after which this frame's source may be written again: the
     /// copy into the encoder's input image, the colour conversion, or the
     /// encode itself for a source read directly.
