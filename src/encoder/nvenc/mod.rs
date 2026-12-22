@@ -359,10 +359,13 @@ impl NvencEncoder {
             )
         }
         .map_err(PixelForgeError::vk("vkCreateSemaphore"))?;
-        tracing::debug!(
-            "NVENC {:?} {width}x{height} {:?}, split mode {}",
-            config.codec,
-            config.bit_depth,
+        let name = match config.codec {
+            Codec::H265 => "H.265",
+            _ => "AV1",
+        };
+        tracing::info!(
+            "Creating {name} encoder: {width}x{height}, chroma_format={:?}, on NVENC (split mode {})",
+            config.chroma_format,
             split_mode()
         );
         Ok(Self {
